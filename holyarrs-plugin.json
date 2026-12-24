@@ -1,0 +1,61 @@
+{
+  "id": "integrity",
+  "name": "Integrity Check",
+  "version": "0.2.0",
+  "author": "lightningdocfd",
+  "description": "Finds damaged video files by checking their structure. Reports only.",
+  "long_description": "Reads every video in the folders you approve and reports files that are cut off, have holes or broken frames, or are not video at all. It does not decode pictures, so some damage can slip through. It never changes or deletes anything. Damaged files show on a Home widget, in alerts and in report.txt in the plugin's data folder.",
+  "how_it_works": [
+    "Approve a movies folder and, if you like, a tv folder.",
+    "It checks new and changed files every 6 hours.",
+    "Damaged files show on Home and are sent to Alerts that take plugin messages."
+  ],
+  "category": "Library",
+  "licence": "MIT",
+  "min_app_version": "1.3.0",
+  "access": {
+    "hosts": [],
+    "folders": [
+      {
+        "name": "movies",
+        "mode": "read",
+        "why": "To check your movie files.",
+        "required": true
+      },
+      {
+        "name": "tv",
+        "mode": "read",
+        "why": "To check your show files.",
+        "required": false
+      }
+    ],
+    "actions": [
+      "pages.home-widget",
+      "alerts.webhooks.send"
+    ]
+  },
+  "settings": [
+    {
+      "key": "jobs",
+      "label": "Files checked at once",
+      "type": "number",
+      "default": "2",
+      "help": "1 to 8. More is faster and busier on the disks."
+    },
+    {
+      "key": "hours",
+      "label": "Hours it may run",
+      "type": "text",
+      "default": "all",
+      "help": "all, or a window such as 1-7 in 24-hour time."
+    }
+  ],
+  "icon_file": "icon.svg",
+  "whats_new": "Home widget and alerts.",
+  "developers": [
+    "lightningdocfd"
+  ],
+  "repo": "https://github.com/lightningdocfd/holyarrs-integrity",
+  "support_email": "66189312+lightningdocfd@users.noreply.github.com",
+  "support_url": "https://github.com/lightningdocfd/holyarrs-integrity/issues"
+}
