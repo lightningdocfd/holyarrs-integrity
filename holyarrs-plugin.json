@@ -1,7 +1,7 @@
 {
   "id": "integrity",
   "name": "Integrity Check",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "lightningdocfd",
   "description": "Finds damaged video files by checking their structure. Reports only.",
   "long_description": "Reads every video in the folders you approve and reports files that are cut off, have holes or broken frames, or are not video at all. It does not decode pictures, so some damage can slip through. It never changes or deletes anything. Damaged files show on a Home widget, in alerts and in report.txt in the plugin's data folder.",
@@ -51,7 +51,7 @@
     }
   ],
   "icon_file": "icon.svg",
-  "whats_new": "Home widget and alerts.",
+  "whats_new": "Checks frames of many more codecs, fragmented MP4 and raw streams. Every file is checked again once.",
   "developers": [
     "lightningdocfd"
   ],

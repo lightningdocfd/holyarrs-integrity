@@ -124,7 +124,7 @@ func TestFolders(t *testing.T) {
 	}
 }
 
-func TestOldRulesRecheckOnlyDamaged(t *testing.T) {
+func TestOldRulesRecheckEverything(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "a.mkv")
 	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
@@ -133,12 +133,82 @@ func TestOldRulesRecheckOnlyDamaged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for status, want := range map[check.Status]bool{check.OK: true, check.Bad: false, check.Unknown: false} {
-		r := record{Rules: 1, ModTime: info.ModTime().UnixNano()}
-		r.Status, r.Size = status, info.Size()
-		s := &scanner{records: map[string]record{p: r}}
-		if got := s.current(p, info); got != want {
-			t.Errorf("%s from old rules: current=%v, want %v", status, got, want)
+	for rules := range rulesVersion + 1 {
+		for _, status := range []check.Status{check.OK, check.Bad, check.Unknown} {
+			r := record{Rules: rules, ModTime: info.ModTime().UnixNano()}
+			r.Status, r.Size = status, info.Size()
+			s := &scanner{records: map[string]record{p: r}}
+			want := rules == rulesVersion && status != check.Unknown
+			if got := s.current(p, info); got != want {
+				t.Errorf("%s from rules %d: current=%v, want %v", status, rules, got, want)
+			}
 		}
+	}
+}
+
+func TestFutureDatedFileIsChecked(t *testing.T) {
+	media, data := t.TempDir(), t.TempDir()
+	p := filepath.Join(media, "future.mkv")
+	write(t, p, "not a video")
+	later := time.Now().Add(48 * time.Hour)
+	if err := os.Chtimes(p, later, later); err != nil {
+		t.Fatal(err)
+	}
+	folders, _ := json.Marshal(map[string]string{"movies": media})
+	env := map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_FOLDERS": string(folders)}
+	s, err := newScanner(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.pass(context.Background()); n != 1 || err != nil {
+		t.Fatalf("future-dated file: %d %v", n, err)
+	}
+}
+
+// Results must outlive a mount that drops, however its folder is written.
+func TestDroppedMountKeepsRecords(t *testing.T) {
+	for name, folders := range map[string]func(base string) map[string]string{
+		"trailing slash": func(b string) map[string]string { return map[string]string{"movies": b + "/mnt/"} },
+		"link":           func(b string) map[string]string { return map[string]string{"movies": b + "/link"} },
+		"nested":         func(b string) map[string]string { return map[string]string{"movies": b, "tv": b + "/mnt"} },
+		"one of two":     func(b string) map[string]string { return map[string]string{"movies": b + "/other", "tv": b + "/link"} },
+	} {
+		base, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mount := filepath.Join(base, "mnt")
+		for _, d := range []string{mount, filepath.Join(base, "other")} {
+			if err := os.Mkdir(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(mount, filepath.Join(base, "link")); err != nil {
+			t.Fatal(err)
+		}
+		film := filepath.Join(mount, "film.mkv")
+		write(t, film, "not a video")
+		write(t, filepath.Join(base, "other", "b.mkv"), "not a video")
+		s := &scanner{data: t.TempDir(), jobs: 1, records: map[string]record{}, folders: folders(base)}
+		if _, err := s.pass(context.Background()); err != nil || s.records[film].Status != check.Bad {
+			t.Fatalf("%s: %v %v", name, err, s.records)
+		}
+		if err := os.Rename(mount, mount+".gone"); err != nil {
+			t.Fatal(err)
+		}
+		if name == "nested" { // the mount point stays behind, empty
+			if err := os.Rename(mount+".gone", filepath.Join(t.TempDir(), "gone")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(mount, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.pass(context.Background()); err != nil || s.records[film].Status != check.Bad {
+			t.Errorf("%s: record lost: %v", name, err)
+		}
+	}
+	if !under("/a.mkv", []string{"/"}) {
+		t.Error("a file is not under /")
 	}
 }

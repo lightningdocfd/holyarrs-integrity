@@ -120,12 +120,18 @@ func TestValidVariants(t *testing.T) {
 	sps := []byte{0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x65, 0x88}
 	run("zeros.h264", cat(sps, make([]byte, 70000)))
 	// NAL padding
-	if err := checkNALs([]byte{0, 0, 0, 2, 0x65, 0x88, 0, 0}, 4); err != nil {
+	if err := checkNALs([]byte{0, 0, 0, 2, 0x65, 0x88, 0, 0}, 4, h264Slice); err != nil {
 		t.Errorf("zero padding: %v", err)
 	}
 
 	// damage must still be reported
-	if checkNALs(cat([]byte{0, 0, 0, 2, 0x65, 0x88}, make([]byte, 4096)), 4) == nil {
+	if checkOBUs(make([]byte, 4096)) == nil || checkOBUs(cat([]byte{0x12, 0}, make([]byte, 4096))) == nil {
+		t.Error("zero-filled AV1 frame accepted")
+	}
+	if err := checkOBUs([]byte{0x12, 0, 0, 0}); err != nil {
+		t.Errorf("AV1 zero padding: %v", err)
+	}
+	if checkNALs(cat([]byte{0, 0, 0, 2, 0x65, 0x88}, make([]byte, 4096)), 4, h264Slice) == nil {
 		t.Error("zero-filled gap accepted as padding")
 	}
 	head := avi("XVID", []byte{0, 0, 1, 0xB6, 1, 2}, nil)
@@ -141,8 +147,8 @@ func TestValidVariants(t *testing.T) {
 	verdict(t, "cut.mp4", mp4(nil)[:40], Bad)
 	cut := avi("XVID", []byte{0, 0, 1, 0xB6, 1, 2}, nil)
 	verdict(t, "cut.avi", cut[:len(cut)-9], Bad)
-	verdict(t, "zerorun.h264", cat(sps, make([]byte, 70000), sps), Bad)
-	if checkNALs([]byte{0, 0, 0, 9, 0x65, 0x88}, 4) == nil {
+	verdict(t, "zerorun.h264", cat(sps, make([]byte, 70000), sps), OK) // zeros before a start code are legal padding
+	if checkNALs([]byte{0, 0, 0, 9, 0x65, 0x88}, 4, h264Slice) == nil {
 		t.Error("overrunning NAL accepted")
 	}
 }

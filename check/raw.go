@@ -10,8 +10,8 @@ import (
 // checkAnnexB scans a raw H.264 or HEVC stream. It has no declared length, so truncation cannot be seen.
 func checkAnnexB(ctx context.Context, f *os.File, r *Result) {
 	buf := make([]byte, 1<<20)
-	zeros, longest, nals, forbidden := 0, 0, 0, 0
-	header, sps, first := false, false, true
+	zeros, longest, nals, forbidden, holes, escapes := 0, 0, 0, 0, 0, 0
+	header, sps, first, slice, escaped := false, false, true, false, false
 	for {
 		if ctx.Err() != nil {
 			r.unknown("stopped")
@@ -19,6 +19,10 @@ func checkAnnexB(ctx context.Context, f *os.File, r *Result) {
 		}
 		n, err := f.Read(buf)
 		for _, c := range buf[:n] {
+			if escaped && c > 3 && slice {
+				escapes++
+			}
+			escaped = false
 			switch {
 			case header:
 				header = false
@@ -29,7 +33,7 @@ func checkAnnexB(ctx context.Context, f *os.File, r *Result) {
 				if r.Codec == "h264" && c&0x1f == 7 || r.Codec == "hevc" && (c>>1)&0x3f == 33 {
 					sps = true
 				}
-				zeros = 0
+				slice, zeros = isSlice(r.Codec, c), 0
 			case c == 0:
 				zeros++
 			case c == 1 && zeros >= 2:
@@ -41,7 +45,12 @@ func checkAnnexB(ctx context.Context, f *os.File, r *Result) {
 					return
 				}
 				longest = max(longest, zeros)
-				zeros = 0
+				if slice && zeros >= minHole {
+					holes++
+				} else if slice && (zeros > 2 || zeros == 2 && c == 2) {
+					escapes++
+				}
+				escaped, zeros = zeros == 2 && c == 3, 0
 			}
 		}
 		if errors.Is(err, io.EOF) {
@@ -59,7 +68,18 @@ func checkAnnexB(ctx context.Context, f *os.File, r *Result) {
 		r.bad("%d NAL headers have the forbidden bit set", forbidden)
 	}
 	if longest > 1<<16 {
-		r.bad("a run of %d zero bytes", longest)
+		r.note("a run of %d zero bytes", longest)
+	}
+	if holes > 0 {
+		r.bad("%d holes of zero bytes inside picture data", holes)
+	}
+	if escapes >= 3 {
+		r.bad("%d byte sequences that are forbidden inside picture data", escapes)
+	} else if escapes > 0 {
+		r.note("%d byte sequences that are forbidden inside picture data", escapes)
+	}
+	if zeros > 1<<16 {
+		r.note("the last %d bytes are zero", zeros)
 	}
 	r.note("raw stream: a cut-off end cannot be detected")
 }
@@ -75,12 +95,11 @@ func checkIVF(ctx context.Context, f *os.File, r *Result) {
 		}
 		return
 	}
-	var check func([]byte) error
-	if string(h[8:12]) == "AV01" {
-		r.Codec, check = "av1", checkOBUs
-	}
+	r.Codec = fourccCodec(string(h[8:12]))
+	check := frameChecker(r.Codec, nil)
+	var t tally
 	declared := int64(le.Uint32(h[24:]))
-	var frames, broken int64
+	var frames, blank int64 // blank counts all-zero records since the last real frame
 	var buf []byte
 	for off := int64(le.Uint16(h[6:])); off < r.Size; {
 		if ctx.Err() != nil {
@@ -89,6 +108,9 @@ func checkIVF(ctx context.Context, f *os.File, r *Result) {
 		}
 		var fh [12]byte
 		if r.Size-off < 12 {
+			if blankAt(f, off, r.Size) {
+				break // zero padding
+			}
 			r.bad("last frame header is cut off")
 			break
 		}
@@ -97,11 +119,11 @@ func checkIVF(ctx context.Context, f *os.File, r *Result) {
 			return
 		}
 		n := int64(le.Uint32(fh[:]))
-		if n > r.Size-off-12 || n > 64<<20 {
+		if n > r.Size-off-12 {
 			r.bad("frame %d overruns the file", frames)
 			break
 		}
-		if check != nil {
+		if check != nil && n <= 64<<20 {
 			if int64(cap(buf)) < n {
 				buf = make([]byte, n)
 			}
@@ -109,17 +131,22 @@ func checkIVF(ctx context.Context, f *os.File, r *Result) {
 				r.unknown("read: %v", err)
 				return
 			}
-			if check(buf[:n]) != nil {
-				broken++
-			}
+			t.frame(check, buf[:n])
 		}
 		frames++
+		if blank++; !allZero(fh[:]) {
+			blank = 0
+		}
 		off += 12 + n
 	}
-	if broken > 0 {
-		r.bad("%d of %d frames are broken", broken, frames)
+	t.report(r)
+	if frames -= blank; frames == 0 {
+		r.bad("no video frames")
 	}
-	if declared > 0 && declared-frames > max(10, declared/50) {
-		r.bad("%d of %d declared frames are present", frames, declared)
+	if blank*12 > 1<<16 && frames < declared {
+		r.bad("the last %d bytes are zero and frames are missing", blank*12)
+	}
+	if declared > 0 && declared != frames { // writers put a length in ticks, or nothing useful, in this field
+		r.note("%d of %d declared frames are present", frames, declared)
 	}
 }

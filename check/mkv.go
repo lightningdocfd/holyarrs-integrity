@@ -5,15 +5,30 @@ import (
 	"errors"
 	"io"
 	"os"
+	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/gravity-zero/mkvgo/mkv"
 	"github.com/gravity-zero/mkvgo/mkv/reader"
 )
 
+var statedSize = regexp.MustCompile(`(?:invalid block data size|element size) (\d+)`)
+
+// readerLimit reports whether the MKV reader refused an item that is over its own limits but fits in the file.
+func readerLimit(err error, size int64) bool {
+	m := statedSize.FindStringSubmatch(err.Error())
+	if m == nil {
+		return strings.Contains(err.Error(), "in-memory metadata exceeds")
+	}
+	n, bad := strconv.ParseInt(m[1], 10, 64)
+	return bad == nil && n <= size
+}
+
 func checkMKV(ctx context.Context, f *os.File, r *Result) {
 	c, err := reader.OpenWithFS(ctx, f.Name(), mkv.FSFrom(nil), reader.WithoutAttachmentData())
 	if err != nil {
-		if ioFailure(err) {
+		if ioFailure(err) || readerLimit(err, r.Size) {
 			r.unknown("read: %v", err)
 		} else {
 			r.bad("cannot parse: %v", err)
@@ -37,14 +52,30 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 	type video struct {
 		check  func([]byte) error
 		prefix []byte
+		tally  tally
 	}
-	videos := map[uint64]video{}
+	videos := map[uint64]*video{}
 	for _, t := range c.Tracks {
 		if t.Type != mkv.VideoTrack {
 			continue
 		}
-		r.Codec = t.Codec
-		v := video{check: frameChecker(t.Codec, t.CodecPrivate)}
+		r.Codec = t.FFprobeCodecName()
+		v := &video{}
+		switch p := t.CodecPrivate; {
+		case t.Codec == "vfw" && len(p) >= 20: // a BITMAPINFOHEADER, not the codec's own record
+			r.Codec = fourccCodec(string(p[16:20]))
+			v.check = frameChecker(r.Codec, nil)
+		case t.Codec == "V_QUICKTIME" && len(p) >= 86 && int64(be.Uint32(p)) == int64(len(p)): // an MP4 sample entry
+			r.Codec = ""
+			if checks := mp4FrameCheckers(r, append(make([]byte, 8), p...)); len(checks) > 0 {
+				v.check = checks[0]
+			}
+		case t.Codec == "V_QUICKTIME" && len(p) >= 8:
+			r.Codec = fourccCodec(string(p[4:8]))
+			v.check = frameChecker(r.Codec, nil)
+		default:
+			v.check = frameChecker(r.Codec, p)
+		}
 		switch t.Compression {
 		case mkv.CompressionNone:
 		case mkv.CompressionHeaderStrip:
@@ -52,18 +83,24 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		default:
 			v.check = nil
 		}
+		if t.Encryption != "" {
+			v.check = nil
+		}
 		if v.check == nil {
-			r.note("no frame check for %s on track %d", t.Codec, t.ID)
+			r.note("no frame check for %s on track %d", r.Codec, t.ID)
 		}
 		videos[t.ID] = v
 	}
 	if len(videos) == 0 {
-		r.bad("no video track")
+		if len(c.Tracks) > 0 {
+			r.unknown("no video track, so not judged")
+		} else {
+			r.bad("no tracks")
+		}
 		return
 	}
 
-	var lastMs, badFrames, frames int64
-	var firstErr error
+	var lastMs, lastByte, frames int64
 	var buf []byte
 	reachedEnd := true // false when the walk stopped with media still unread
 	for {
@@ -76,7 +113,10 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 			break
 		}
 		if err != nil {
-			if ioFailure(err) {
+			if ioFailure(err) || readerLimit(err, r.Size) {
+				for _, v := range videos {
+					v.tally.report(r)
+				}
 				r.unknown("read: %v", err)
 				return
 			}
@@ -92,7 +132,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 			}
 			break
 		}
-		lastMs = max(lastMs, blk.Timecode+blk.Duration)
+		lastMs, lastByte = max(lastMs, blk.Timecode+blk.Duration), max(lastByte, blk.DataOffset+blk.Size)
 		v, ok := videos[blk.TrackNumber]
 		if !ok {
 			continue
@@ -106,23 +146,38 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 			buf = append(append(buf[:0], v.prefix...), data...)
 			data = buf
 		}
-		if err := v.check(data); err != nil {
-			badFrames++
-			if firstErr == nil {
-				firstErr = err
-				r.note("first broken frame at %d s", blk.Timecode/1000)
-			}
+		before := v.tally.broken
+		if v.tally.frame(v.check, data); before == 0 && v.tally.broken == 1 {
+			r.note("first broken frame at %d s", blk.Timecode/1000)
 		}
 	}
-	if badFrames > 0 {
-		r.bad("%d of %d video frames are broken: %v", badFrames, frames, firstErr)
+	for _, v := range videos {
+		v.tally.report(r)
 	}
 	if frames == 0 {
 		r.bad("no video frames")
 	}
 	if reachedEnd {
+		if c.SegmentEnd == lastByte || c.SegmentEnd > lastByte && c.SegmentEnd <= r.Size && (c.SegmentEnd-lastByte <= 4096 || !blankAt(f, lastByte, c.SegmentEnd)) { // muxers may close with a few zeros
+			if float64(c.DurationMs)*0.98 > float64(lastMs) {
+				r.note("the declared length is %d s, but the file is complete at %d s", c.DurationMs/1000, lastMs/1000)
+			}
+			return
+		}
+		// Sizes over a terabyte were never filled in, and small mistakes are common.
+		if missing := c.SegmentEnd - r.Size; missing > 1<<16 && missing < 1<<40 && (c.DurationMs <= 0 || float64(c.DurationMs-lastMs) > 2000) {
+			r.bad("%d bytes are missing from the end (cut short)", missing)
+			return
+		}
 		checkDuration(r, float64(lastMs)/1000, float64(c.DurationMs)/1000)
 	}
+}
+
+// blankAt reports whether the bytes from off, up to 64 KB before end, are all zero.
+func blankAt(f *os.File, off, end int64) bool {
+	b := make([]byte, min(end-off, 1<<16))
+	n, _ := f.ReadAt(b, off)
+	return allZero(b[:n])
 }
 
 // checkDuration flags media that stops well before the length the header declares.

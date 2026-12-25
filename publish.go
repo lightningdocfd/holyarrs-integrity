@@ -10,11 +10,11 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/lightningdocfd/holyarrs-integrity/check"
@@ -25,8 +25,8 @@ const (
 	widgetRows  = 20 // the most rows a Home widget card takes
 )
 
-// errTooMany marks a message HolyArrs did not take, so sending it again cannot repeat it.
-var errTooMany = errors.New("too many messages")
+// errNotTaken marks a message HolyArrs did not take, so sending it again cannot repeat it.
+var errNotTaken = errors.New("not taken")
 
 // host is HolyArrs as the plugin reaches it; a zero host publishes nothing.
 type host struct{ target, token string }
@@ -44,18 +44,26 @@ func (h host) send(ctx context.Context, wait time.Duration, method, path string,
 	}
 	req.Header.Set("Authorization", "Bearer "+h.token)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+	connected := false
+	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected = true }}))
+	client := &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)
 	if err != nil {
+		if !connected {
+			err = fmt.Errorf("%w: %w", errNotTaken, err)
+		}
 		return err
 	}
 	defer res.Body.Close()
-	if res.StatusCode == http.StatusTooManyRequests {
-		return errTooMany
-	}
 	if res.StatusCode/100 != 2 {
 		msg, _ := io.ReadAll(io.LimitReader(res.Body, 200))
-		return fmt.Errorf("%s %s: %s %s", method, path, res.Status, msg)
+		err := fmt.Errorf("%s %s: %s %s", method, path, res.Status, msg)
+		// 3xx and 4xx are refusals and 503 is HolyArrs starting; other errors may have reached some channels
+		if res.StatusCode/100 == 3 || res.StatusCode/100 == 4 || res.StatusCode == http.StatusServiceUnavailable {
+			err = fmt.Errorf("%w: %w", errNotTaken, err)
+		}
+		return err
 	}
 	return nil
 }
@@ -159,7 +167,7 @@ func (s *scanner) alert(ctx context.Context, bad []record) {
 		return
 	}
 	log.Printf("alert: %v", err)
-	if errors.Is(err, errTooMany) || errors.Is(err, syscall.ECONNREFUSED) {
+	if errors.Is(err, errNotTaken) {
 		if err := saveAlerted(path, before); err != nil { // not delivered: try again later
 			log.Printf("alert list: %v", err)
 		}

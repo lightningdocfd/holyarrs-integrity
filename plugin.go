@@ -20,8 +20,8 @@ import (
 	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
 
-// rulesVersion changes when results read differently, so stored damaged files are checked again.
-const rulesVersion = 2
+// rulesVersion changes when the checks change, so every stored file is checked again.
+const rulesVersion = 3
 
 const (
 	settle      = 10 * time.Minute // files newer than this may still be copying
@@ -121,15 +121,14 @@ func (s *scanner) load() error {
 	return sc.Err()
 }
 
-// find lists the video files and the folders that were read in full and held at least one.
-func (s *scanner) find(ctx context.Context) (files map[string]fs.FileInfo, complete []string, roots []string) {
-	files = map[string]fs.FileInfo{}
+// find lists the video files, the folders not read in full or found empty, and whether every folder was located.
+func (s *scanner) find(ctx context.Context) (files map[string]fs.FileInfo, complete, partial []string, located bool) {
+	files, located = map[string]fs.FileInfo{}, true
 	for name, dir := range s.folders {
 		root, err := filepath.EvalSymlinks(dir)
 		if err != nil {
-			root = dir
+			root, located = filepath.Clean(dir), false // a link may lead anywhere
 		}
-		roots = append(roots, root)
 		whole, found := true, 0
 		err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if ctx.Err() != nil {
@@ -164,20 +163,21 @@ func (s *scanner) find(ctx context.Context) (files map[string]fs.FileInfo, compl
 		})
 		if err != nil || !whole || found == 0 {
 			log.Printf("folder %s: keeping earlier results, its file list is empty or incomplete", name)
+			partial = append(partial, root)
 			continue
 		}
 		complete = append(complete, root)
 	}
-	return files, complete, roots
+	return files, complete, partial, located
 }
 
 func under(path string, roots []string) bool {
-	return slices.ContainsFunc(roots, func(r string) bool { return strings.HasPrefix(path, r+string(filepath.Separator)) })
+	return slices.ContainsFunc(roots, func(r string) bool { return strings.HasPrefix(path, strings.TrimSuffix(r, "/")+"/") })
 }
 
 func (s *scanner) current(path string, info fs.FileInfo) bool {
 	r, ok := s.records[path]
-	return ok && r.Status != check.Unknown && (r.Rules == rulesVersion || r.Rules == 1 && r.Status == check.OK) && r.Size == info.Size() && r.ModTime == info.ModTime().UnixNano()
+	return ok && r.Status != check.Unknown && r.Rules == rulesVersion && r.Size == info.Size() && r.ModTime == info.ModTime().UnixNano()
 }
 
 // waitForHours blocks until the allowed window, returning false when stopped.
@@ -194,14 +194,14 @@ func (s *scanner) waitForHours(ctx context.Context) bool {
 
 // pass checks every new or changed file once and returns how many it checked.
 func (s *scanner) pass(ctx context.Context) (int, error) {
-	files, complete, roots := s.find(ctx)
+	files, complete, partial, located := s.find(ctx)
 	if ctx.Err() != nil {
 		return 0, nil
 	}
 	// Forget deleted files and unapproved folders; a dropped mount must not erase what is known.
 	maps.DeleteFunc(s.records, func(p string, _ record) bool {
 		_, ok := files[p]
-		return !ok && (under(p, complete) || !under(p, roots))
+		return !ok && !under(p, partial) && (located || under(p, complete))
 	})
 	if err := s.save(); err != nil {
 		return 0, err
@@ -214,7 +214,8 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 
 	var todo []string
 	for _, p := range slices.Sorted(maps.Keys(files)) {
-		if !s.current(p, files[p]) && time.Since(files[p].ModTime()) >= settle {
+		age := time.Since(files[p].ModTime())
+		if !s.current(p, files[p]) && (age >= settle || age < -24*time.Hour) { // a date over a day ahead is wrong, not fresh
 			todo = append(todo, p)
 		}
 	}

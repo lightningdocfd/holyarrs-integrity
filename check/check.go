@@ -59,10 +59,40 @@ func ioFailure(err error) bool {
 	return errors.As(err, &pe) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// recovered turns a checker crash into a note and keeps a verdict already reached.
+func (r *Result) recovered() {
+	if p := recover(); p != nil {
+		r.unknown("checker failed: %v", p)
+	}
+}
+
+// otherFormat names a playable format that sometimes carries the wrong file extension.
+func otherFormat(b []byte) string {
+	at := func(i int, s string) bool { return len(b) >= i+len(s) && string(b[i:i+len(s)]) == s }
+	switch {
+	case at(0, "G") && at(188, "G") && at(376, "G"), at(4, "G") && at(196, "G") && at(388, "G"):
+		return "MPEG transport stream"
+	case at(0, "\x00\x00\x01\xba"), at(0, "\x00\x00\x01\xb3"):
+		return "MPEG"
+	case at(0, "\x00\x00\x01\xb0"), at(0, "\x00\x00\x01\x00"), at(0, "\x00\x00\x01\x20"):
+		return "raw MPEG-4"
+	case at(0, "\x30\x26\xb2\x75\x8e\x66\xcf\x11"):
+		return "WMV"
+	case at(0, "FLV\x01"):
+		return "FLV"
+	case at(0, "OggS"):
+		return "Ogg"
+	case at(0, ".RMF"):
+		return "RealMedia"
+	}
+	return ""
+}
+
 // isMP4Box reports whether name can open an MP4 or QuickTime file.
 func isMP4Box(name string) bool {
 	switch name {
-	case "ftyp", "moov", "mdat", "wide", "free", "skip":
+	case "ftyp", "moov", "mdat", "wide", "free", "skip", "pnot", "PICT", "prfl", "junk", "uuid", "pdin", "meta",
+		"styp", "moof", "sidx", "ssix", "emsg", "prft":
 		return true
 	}
 	return false
@@ -71,12 +101,7 @@ func isMP4Box(name string) bool {
 // File checks one file.
 func File(ctx context.Context, path string) (res Result) {
 	res = Result{Path: path, Status: OK}
-	defer func() {
-		if p := recover(); p != nil {
-			res.Status = Unknown
-			res.note("checker failed: %v", p)
-		}
-	}()
+	defer res.recovered()
 	f, err := os.Open(path)
 	if err != nil {
 		res.unknown("open: %v", err)
@@ -89,7 +114,7 @@ func File(ctx context.Context, path string) (res Result) {
 		return res
 	}
 	res.Size = st.Size()
-	head := make([]byte, 12)
+	head := make([]byte, 400)
 	n, err := f.ReadAt(head, 0)
 	if err != nil && !errors.Is(err, io.EOF) {
 		res.unknown("read: %v", err)
@@ -101,10 +126,10 @@ func File(ctx context.Context, path string) (res Result) {
 	case bytes.HasPrefix(head, []byte{0x1A, 0x45, 0xDF, 0xA3}):
 		res.Format = "matroska"
 		checkMKV(ctx, f, &res)
-	case n == 12 && isMP4Box(string(head[4:8])):
+	case n >= 12 && isMP4Box(string(head[4:8])):
 		res.Format = "mp4"
 		checkMP4(ctx, f, &res)
-	case n == 12 && string(head[:4]) == "RIFF" && string(head[8:]) == "AVI ":
+	case n >= 12 && string(head[:4]) == "RIFF" && string(head[8:12]) == "AVI ":
 		res.Format = "avi"
 		checkAVI(ctx, f, &res)
 	case bytes.HasPrefix(head, []byte("DKIF")):
@@ -117,6 +142,10 @@ func File(ctx context.Context, path string) (res Result) {
 		res.Format, res.Codec = "annexb", "hevc"
 		checkAnnexB(ctx, f, &res)
 	case ext == ".mkv" || ext == ".webm" || ext == ".mp4" || ext == ".m4v" || ext == ".mov" || ext == ".avi" || ext == ".ivf":
+		if other := otherFormat(head); other != "" {
+			res.unknown("this is a %s file named %s, which is not checked", other, ext)
+			return res
+		}
 		res.bad("the header is not that of a %s file", ext[1:])
 	default:
 		res.unknown("unsupported format")

@@ -9,17 +9,23 @@ A [HolyArrs](https://github.com/HolyArrs/HolyArrs) plugin that finds damaged vid
 - Video frames whose internal sizes do not add up.
 - Video files with no recognised video header.
 
-Formats: MKV, WebM, MP4, MOV, AVI, IVF and raw H.264 or HEVC. H.264, HEVC and AV1 frames are checked inside MKV and MP4.
+Formats: MKV, WebM, MP4, MOV, AVI, IVF and raw H.264 or HEVC. Fragmented MP4 is included.
+
+Frames are checked for H.264, HEVC, AV1, VP8, VP9, MPEG-1, MPEG-2, MPEG-4 (XviD, DivX), H.263, VC-1, Motion JPEG, ProRes, DV and DNxHD. For DNxHD only the frame header is checked. For WMV and old Microsoft MPEG-4, only blank frames are found.
+
+One or two frames that merely look odd are noted, not called damaged.
 
 ## What it misses
 
 - Damaged picture data where the file's layout is intact. Only decoding finds that.
 - A cleanly cut MKV missing less than 10 seconds or 2% of its length.
 - Holes inside audio, or inside video in codecs whose frames are not checked.
-- Some AV1 damage, and most damage to raw streams.
-- Fragmented MP4 is not judged.
+- Overwritten data that stays inside one frame, for most codecs.
+- Zero-filled holes inside one VP8, VP9 or AV1 frame are only noted, because the format allows them.
+- In raw streams, a cut-off end and most overwritten stretches. Zero-filled holes are found.
+- A fragmented MP4 cut exactly between two fragments, unless it declares its length. A blank tail starting there is only noted.
 
-A file that cannot be read, for example on a dropped network share, is not called damaged.
+A file in another format under a video name (for example a transport stream named `.mp4`) is listed as not judged. A file that cannot be read, for example on a dropped network share, is not called damaged.
 
 ## Settings and access
 

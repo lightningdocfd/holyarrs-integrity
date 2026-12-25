@@ -1,6 +1,7 @@
 package check
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 )
@@ -25,14 +26,33 @@ func allZero(b []byte) bool {
 	return true
 }
 
-// checkNALs verifies that length-prefixed NAL units fill the sample exactly.
-func checkNALs(b []byte, width int) error {
+// checkNALs verifies that length-prefixed NAL units fill the sample exactly and that slices have no holes.
+func checkNALs(b []byte, width int, slice func(header byte) bool) error {
+	picture, tail := false, 0 // whether a slice came by, and the zeros that end the last unit
+	var gap error
 	for p := 0; p < len(b); {
-		if allZero(b[p:]) {
+		zeros := len(b) - p - len(bytes.TrimLeft(b[p:], "\x00"))
+		if zeros == len(b)-p {
 			if len(b)-p <= 64 {
-				return nil // padding
+				return gap // padding
+			}
+			if picture && tail < minHole { // a hole would rarely start exactly where a unit ends
+				return hintErr(fmt.Sprintf("%d zero bytes after the last unit", len(b)-p))
 			}
 			return fmt.Errorf("%d zero bytes where picture data should be", len(b)-p)
+		}
+		if zeros >= width { // empty units, passed in one step
+			if zeros >= minHole && tail >= minHole {
+				return holeErr(tail + zeros)
+			}
+			if zeros >= minHole {
+				gap = hintErr(fmt.Sprintf("%d zero bytes between units", zeros))
+			}
+			p, tail = p+zeros/width*width, 0
+			continue
+		}
+		if len(b)-p < width && picture {
+			return hintErr("stray bytes after the last NAL unit")
 		}
 		if len(b)-p < width {
 			return errors.New("stray bytes after the last NAL unit")
@@ -49,17 +69,37 @@ func checkNALs(b []byte, width int) error {
 		if n > 0 && b[p]&0x80 != 0 {
 			return errors.New("NAL header has the forbidden bit set")
 		}
+		tail = n - len(bytes.TrimRight(b[p:p+n], "\x00"))
+		if n > 0 && slice(b[p]) {
+			picture = true
+			if err := sliceHole(b[p : p+n]); err != nil {
+				return err
+			}
+		}
 		p += n
 	}
-	return nil
+	return gap
 }
 
 // checkOBUs verifies that AV1 open bitstream units fill the temporal unit exactly.
 func checkOBUs(b []byte) error {
+	picture := false
 	for p := 0; p < len(b); {
 		h := b[p]
+		if h == 0 && allZero(b[p:]) {
+			if len(b)-p <= 64 {
+				return nil // padding
+			}
+			if picture {
+				return hintErr(fmt.Sprintf("%d zero bytes after the last unit", len(b)-p))
+			}
+			return fmt.Errorf("%d zero bytes where picture data should be", len(b)-p)
+		}
 		if h&0x80 != 0 {
 			return errors.New("OBU header has the forbidden bit set")
+		}
+		if t := h >> 3 & 15; t == 3 || t == 4 || t == 6 { // frame header, tile group, frame
+			picture = true
 		}
 		p++
 		if h&0x04 != 0 {
@@ -86,16 +126,4 @@ func checkOBUs(b []byte) error {
 		p += int(n)
 	}
 	return nil
-}
-
-// frameChecker returns the per-frame structure test for a codec, or nil when there is none.
-func frameChecker(codec string, private []byte) func([]byte) error {
-	if codec == "av1" {
-		return checkOBUs
-	}
-	w := nalLengthSize(codec, private)
-	if w == 0 {
-		return nil
-	}
-	return func(b []byte) error { return checkNALs(b, w) }
 }
