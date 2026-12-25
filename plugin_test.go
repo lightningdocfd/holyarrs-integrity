@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
 
 func write(t *testing.T, path, content string) {
@@ -119,5 +121,24 @@ func TestFolders(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(data, reportName)); !strings.Contains(string(b), "why not") {
 		t.Fatalf("unjudged files not listed: %s", b)
+	}
+}
+
+func TestOldRulesRecheckOnlyDamaged(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a.mkv")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for status, want := range map[check.Status]bool{check.OK: true, check.Bad: false, check.Unknown: false} {
+		r := record{Rules: 1, ModTime: info.ModTime().UnixNano()}
+		r.Status, r.Size = status, info.Size()
+		s := &scanner{records: map[string]record{p: r}}
+		if got := s.current(p, info); got != want {
+			t.Errorf("%s from old rules: current=%v, want %v", status, got, want)
+		}
 	}
 }

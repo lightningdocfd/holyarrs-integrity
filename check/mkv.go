@@ -65,6 +65,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 	var lastMs, badFrames, frames int64
 	var firstErr error
 	var buf []byte
+	reachedEnd := true // false when the walk stopped with media still unread
 	for {
 		if ctx.Err() != nil {
 			r.unknown("stopped")
@@ -79,7 +80,16 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 				r.unknown("read: %v", err)
 				return
 			}
-			r.bad("read error after %d s: %v", lastMs/1000, err)
+			var damage *reader.DamageError
+			switch {
+			case errors.As(err, &damage): // readable media follows the damage
+				reachedEnd = false
+				r.bad("damaged from about %d s (byte %d): the file carries on past this point, so replace it", lastMs/1000, damage.Offset)
+			case lastMs > 0 && errors.Is(err, io.ErrUnexpectedEOF):
+				r.bad("file is cut off after %d s", lastMs/1000)
+			default:
+				r.bad("cannot read past %d s: %v", lastMs/1000, err)
+			}
 			break
 		}
 		lastMs = max(lastMs, blk.Timecode+blk.Duration)
@@ -110,7 +120,9 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 	if frames == 0 {
 		r.bad("no video frames")
 	}
-	checkDuration(r, float64(lastMs)/1000, float64(c.DurationMs)/1000)
+	if reachedEnd {
+		checkDuration(r, float64(lastMs)/1000, float64(c.DurationMs)/1000)
+	}
 }
 
 // checkDuration flags media that stops well before the length the header declares.

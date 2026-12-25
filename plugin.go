@@ -20,8 +20,8 @@ import (
 	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
 
-// rulesVersion changes when the checker's verdicts change, so stored results are checked again.
-const rulesVersion = 1
+// rulesVersion changes when results read differently, so stored damaged files are checked again.
+const rulesVersion = 2
 
 const (
 	settle      = 10 * time.Minute // files newer than this may still be copying
@@ -177,7 +177,7 @@ func under(path string, roots []string) bool {
 
 func (s *scanner) current(path string, info fs.FileInfo) bool {
 	r, ok := s.records[path]
-	return ok && r.Status != check.Unknown && r.Rules == rulesVersion && r.Size == info.Size() && r.ModTime == info.ModTime().UnixNano()
+	return ok && r.Status != check.Unknown && (r.Rules == rulesVersion || r.Rules == 1 && r.Status == check.OK) && r.Size == info.Size() && r.ModTime == info.ModTime().UnixNano()
 }
 
 // waitForHours blocks until the allowed window, returning false when stopped.
