@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Damaged files</title>
+<style>
+:root { color-scheme: light; --fg: #1d1d1f; --card: #f2f2f4; --line: #d8d8dc; }
+:root[data-theme='dark'] { color-scheme: dark; --fg: #eee; --card: #222226; --line: #3a3a40; }
+body { margin: 0; padding: 16px; color: var(--ha-text, var(--fg)); font-family: var(--ha-font, system-ui); }
+.card { background: var(--ha-surface, var(--card)); border: 1px solid var(--ha-line, var(--line)); border-radius: var(--ha-radius, 12px); padding: 12px; margin: 0 0 12px; overflow-wrap: anywhere; }
+.name { font-weight: 600; }
+.small { color: var(--ha-text-muted, inherit); font-size: .85em; }
+button { background: var(--ha-accent-fill, #d42d24); color: var(--ha-on-accent, #fff); border: 0; border-radius: 8px; padding: 8px 12px; font: inherit; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+summary { cursor: pointer; }
+details { margin: 4px 0 12px; }
+.offer { border-top: 1px solid var(--ha-line, var(--line)); padding: 8px 0; }
+</style>
+</head>
+<body>
+<h1>Damaged files</h1>
+<p class="small">Nothing is searched or replaced until you press a button.</p>
+<div id="list"></div>
+<script type="application/json" id="data">__DATA__</script>
+<script>__APP__</script>
+</body>
+</html>

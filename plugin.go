@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"maps"
@@ -28,6 +29,8 @@ const (
 	passEvery   = 6 * time.Hour
 	resultsName = "results.jsonl"
 	reportName  = "report.txt"
+
+	downloadsName = "downloads"
 )
 
 var videoExt = map[string]bool{
@@ -43,15 +46,22 @@ type record struct {
 }
 
 type scanner struct {
-	data    string
-	folders map[string]string
-	jobs    int
-	from    int // first hour the plugin may run; from == to means always
-	to      int
+	checkDownloads bool
+	notes          []string // folder mistakes, guarded by recMu
+	filmsElsewhere bool     // the last folder check that worked found no film in place
+	fullDetails    bool     // the widget shows every reason instead of a short phrase
+	data           string
+	folders        map[string]string
+	jobs           int
+	from           int // first hour the plugin may run; from == to means always
+	to             int
 
-	host host
+	host      host
+	downloads string            // approved download folder, never scanned
+	approved  map[string]string // every approved folder, downloads included
 
 	mu      sync.Mutex
+	recMu   sync.RWMutex // guards changes to records against the page's reads
 	records map[string]record
 }
 
@@ -82,9 +92,15 @@ func inWindow(hour, from, to int) bool {
 
 func newScanner(getenv func(string) string) (*scanner, error) {
 	s := &scanner{data: getenv("HOLYARRS_PLUGIN_DATA"), jobs: 2, records: map[string]record{}}
-	if err := json.Unmarshal([]byte(getenv("HOLYARRS_PLUGIN_FOLDERS")), &s.folders); err != nil || len(s.folders) == 0 {
+	err := json.Unmarshal([]byte(getenv("HOLYARRS_PLUGIN_FOLDERS")), &s.folders)
+	s.approved = maps.Clone(s.folders)
+	s.downloads = s.folders[downloadsName]
+	delete(s.folders, downloadsName)
+	if err != nil || len(s.folders) == 0 {
 		return nil, errors.New("no folders approved: give the plugin a movies or tv folder")
 	}
+	s.fullDetails = getenv("HOLYARRS_PLUGIN_SETTING_WIDGET_DETAILS") == "full"
+	s.checkDownloads, _ = strconv.ParseBool(getenv("HOLYARRS_PLUGIN_SETTING_CHECK_DOWNLOADS"))
 	if n, err := strconv.Atoi(getenv("HOLYARRS_PLUGIN_SETTING_JOBS")); err == nil {
 		s.jobs = min(max(n, 1), 8)
 	}
@@ -94,7 +110,6 @@ func newScanner(getenv func(string) string) (*scanner, error) {
 		}
 		s.host = host{t, getenv("HOLYARRS_PLUGIN_TOKEN")}
 	}
-	var err error
 	if s.from, s.to, err = parseHours(getenv("HOLYARRS_PLUGIN_SETTING_HOURS")); err != nil {
 		log.Printf("%v; running at all hours", err)
 	}
@@ -110,20 +125,32 @@ func (s *scanner) load() error {
 		return err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	for sc.Scan() {
+	in := bufio.NewReader(f) // takes a line of any length
+	for {
+		line, err := in.ReadBytes('\n')
 		var r record
-		if json.Unmarshal(sc.Bytes(), &r) == nil && r.Path != "" { // a half-written last line is skipped
+		if json.Unmarshal(line, &r) == nil && r.Path != "" { // a half-written last line is skipped
 			s.records[r.Path] = r
 		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
-	return sc.Err()
 }
 
 // find lists the video files, the folders not read in full or found empty, and whether every folder was located.
 func (s *scanner) find(ctx context.Context) (files map[string]fs.FileInfo, complete, partial []string, located bool) {
 	files, located = map[string]fs.FileInfo{}, true
+	skip := ""
+	if s.downloads != "" {
+		var err error
+		if skip, err = filepath.EvalSymlinks(s.downloads); err != nil {
+			skip = filepath.Clean(s.downloads)
+		}
+	}
 	for name, dir := range s.folders {
 		root, err := filepath.EvalSymlinks(dir)
 		if err != nil {
@@ -138,6 +165,9 @@ func (s *scanner) find(ctx context.Context) (files map[string]fs.FileInfo, compl
 				whole = false
 				log.Printf("cannot read %s: %v", p, err)
 				return nil
+			}
+			if p != root && p == skip && d.IsDir() {
+				return filepath.SkipDir
 			}
 			if p != root && strings.HasPrefix(d.Name(), ".") {
 				if d.IsDir() {
@@ -192,6 +222,32 @@ func (s *scanner) waitForHours(ctx context.Context) bool {
 	return ctx.Err() == nil
 }
 
+// order puts files last judged damaged first, so their verdicts are renewed soonest.
+func (s *scanner) order(todo []string) []string {
+	s.recMu.RLock()
+	defer s.recMu.RUnlock()
+	bad := func(p string) int {
+		if s.records[p].Status == check.Bad {
+			return 0
+		}
+		return 1
+	}
+	slices.SortStableFunc(todo, func(a, b string) int { return bad(a) - bad(b) })
+	return todo
+}
+
+// waiting counts files judged damaged under older rules, which the page holds back until rechecked.
+func (s *scanner) waiting() (n int) {
+	s.recMu.RLock()
+	defer s.recMu.RUnlock()
+	for _, r := range s.records {
+		if r.Status == check.Bad && r.Rules != rulesVersion {
+			n++
+		}
+	}
+	return n
+}
+
 // pass checks every new or changed file once and returns how many it checked.
 func (s *scanner) pass(ctx context.Context) (int, error) {
 	files, complete, partial, located := s.find(ctx)
@@ -199,10 +255,12 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	// Forget deleted files and unapproved folders; a dropped mount must not erase what is known.
+	s.recMu.Lock()
 	maps.DeleteFunc(s.records, func(p string, _ record) bool {
 		_, ok := files[p]
 		return !ok && !under(p, partial) && (located || under(p, complete))
 	})
+	s.recMu.Unlock()
 	if err := s.save(); err != nil {
 		return 0, err
 	}
@@ -219,6 +277,7 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 			todo = append(todo, p)
 		}
 	}
+	todo = s.order(todo)
 	log.Printf("pass: %d video files, %d to check", len(files), len(todo))
 
 	paths := make(chan string)
@@ -243,10 +302,12 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 				if err != nil {
 					writeErr = err
 				}
+				s.recMu.Lock()
 				s.records[p] = r
+				s.recMu.Unlock()
 				checked++
 				if res.Status == check.Bad {
-					log.Printf("BAD %s: %s", p, strings.Join(res.Reasons, "; "))
+					log.Print(oneLine("BAD " + p + ": " + strings.Join(res.Reasons, "; ")))
 				}
 				if checked%100 == 0 {
 					log.Printf("checked %d of %d", checked, len(todo))
@@ -299,9 +360,9 @@ func (s *scanner) report(ctx context.Context) error {
 		count[r.Status]++
 		switch r.Status {
 		case check.Bad:
-			fmt.Fprintf(&bad, "%s\n    %s\n", p, strings.Join(r.Reasons, "; "))
+			fmt.Fprintf(&bad, "%s\n    %s\n", oneLine(p), oneLine(strings.Join(r.Reasons, "; ")))
 		case check.Unknown:
-			fmt.Fprintf(&unjudged, "%s\n    %s\n", p, strings.Join(r.Notes, "; "))
+			fmt.Fprintf(&unjudged, "%s\n    %s\n", oneLine(p), oneLine(strings.Join(r.Notes, "; ")))
 		}
 	}
 	head := fmt.Sprintf("%d ok, %d bad, %d could not be judged", count[check.OK], count[check.Bad], count[check.Unknown])
@@ -317,16 +378,37 @@ func replaceFile(path, content string) error {
 	return os.Rename(path+".new", path)
 }
 
+// announce sends the widget, as every start must, trying for a minute while HolyArrs is still starting.
+func (s *scanner) announce(ctx context.Context) {
+	for wait := time.Second; ; wait *= 2 {
+		s.checkSetup(ctx)
+		if !s.publish(ctx) || wait > 32*time.Second {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
 func runPlugin(ctx context.Context) error {
 	s, err := newScanner(os.Getenv)
 	if err != nil {
 		return err
 	}
-	s.publish(ctx) // the widget must be sent again on every start
+	if s.host.target != "" {
+		c := newImportChecker(s, os.Getenv)
+		go c.serve(ctx)
+		go s.servePages(ctx)
+	}
+	s.announce(ctx)
 	for {
 		if !s.waitForHours(ctx) {
 			return nil
 		}
+		s.checkSetup(ctx)
 		if _, err := s.pass(ctx); err != nil {
 			return err
 		}

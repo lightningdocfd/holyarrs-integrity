@@ -2,15 +2,15 @@
 
 A [HolyArrs](https://github.com/HolyArrs/HolyArrs) plugin that finds damaged video files, so you know which ones to download again.
 
-A download or copy can end early or lose part of a file, and the library still lists it as present. You usually find out halfway through watching. This plugin reads the structure of every video in the folders you approve and tells you which files are broken. It does not decode pictures, and it never changes, moves or deletes a media file.
+A download or copy can end early or lose part of a file, and the library still lists it as present. You usually find out halfway through watching. This plugin reads the structure of every video in the folders you approve and tells you which files are broken. It does not decode pictures. The plugin itself never changes, moves or deletes a media file: a replacement happens only when you ask for one.
 
 ![Check, notify, replace by hand, confirm](docs/workflow.svg)
 
 ## How it fits your workflow
 
 1. **It checks.** On first start it reads your whole library, then new and changed files every 6 hours. The first pass can take hours.
-2. **It tells you.** Damaged files appear on a Home widget and in `report.txt`. An alert lists newly found ones. To get alerts, turn on a HolyArrs alert that takes plugin messages.
-3. **You replace the file.** In HolyArrs, Sonarr or Radarr, remove the damaged file (keep a recycle bin turned on) and search for a new copy. Removing it first matters: an app that still counts the file as present may skip a copy of the same quality. If the new copy is damaged too, pick a different release.
+2. **It tells you.** Damaged files appear on a Home widget, on the **Damaged files** page and in `report.txt`. An alert lists newly found ones. To get alerts, turn on a HolyArrs alert that takes plugin messages.
+3. **You replace the file.** On the Damaged files page, press **Find a new copy**, pick a release and confirm. HolyArrs downloads it and keeps the old file aside. You can also replace it yourself in HolyArrs, Sonarr or Radarr.
 4. **It confirms.** The next pass checks the new file. Once the damaged one is gone, it leaves the widget and report.
 
 ![The Home widget and an alert](docs/widget-and-alert.svg)
@@ -19,20 +19,18 @@ A download or copy can end early or lose part of a file, and the library still l
 
 Alerts are sent once for each newly damaged file. A file found before you turned alerts on is not sent again, but it stays on the widget.
 
-### Automatic replacement (not built)
-
-Today step 3 is always yours. A later version could offer to start the search for you, as an option that is off until you turn it on. It is an idea, not a promise or a date.
+Turn on **Check downloads** to stop damaged downloads before they reach your library.
 
 ## Install
 
-Needs HolyArrs 1.3.0 or newer on Linux (the Docker image counts).
+Needs HolyArrs 1.4.0 or newer on Linux (the Docker image counts).
 
 1. From [Releases](https://github.com/lightningdocfd/holyarrs-integrity/releases), download the zip for your CPU: `amd64`, `arm64` or `armv7`.
 2. Unzip it into `<config>/plugins/_dev/integrity/`.
 3. In HolyArrs, open Plugins, turn on developer mode and choose **Install from folder**.
-4. Approve the `movies` folder (and `tv` if you like), the Home widget and Alerts.
+4. Approve the `movies` folder (and `tv` if you like): pick the same folders HolyArrs uses as libraries. Approve the permissions; HolyArrs warns about **Can stop imports**.
 
-To update, replace the files and choose **Reload**. A release that changes the rules checks every file again.
+To update, replace the files and choose **Reload**. A release that changes the checks reads every file again, starting with the ones last judged damaged.
 
 ## What it finds
 
@@ -59,21 +57,56 @@ One or two frames that merely look odd are noted, not called damaged.
 
 A file in another format under a video name (for example a transport stream named `.mp4`) is listed as not judged. A file that cannot be read, for example on a dropped network share, is not called damaged.
 
+## Checking downloads before import
+
+Off until you turn on **Check downloads** and give the plugin your `downloads` folder. That folder is never part of the library scan. HolyArrs shows the warning **Can stop imports** for this permission.
+
+- While a download is being checked it shows as **Processing**. One download is checked at a time, whatever the allowed hours.
+- A damaged video turns the download down and HolyArrs searches again. After 3 rejections (a setting) of the same title, the next damaged one waits in Review. A clean download of a movie starts its count again; for a show, a clean copy of an episode takes back that episode's rejections (named like `S01E02`).
+- A video that looks damaged but changed in the last 10 minutes may still be copying, so it is checked again before it is turned down.
+- A file that cannot be judged or read is never a reason to reject. Neither is a download with no video in an approved folder.
+- After a restart, an unfinished check starts again when HolyArrs next asks.
+
+## Damaged files page
+
+Lists the damaged files of the last scan, without any replaced since under the same name. Nothing happens until you press.
+
+1. **Find a new copy** finds the title and searches, without grabbing anything.
+2. It offers up to 3 releases that were refused for nothing but your copy already being good enough, most seeders first. Releases you turned down before, for any episode, are left out. One with the same name as the damaged copy comes last and is labelled.
+3. **Use this one**, then **Replace the damaged file with this**, sends it to your downloader.
+
+It offers nothing for a file that matches no title, holds several episodes, or already has a download running. The person pressing needs the right to manage the Library.
+
+## Folders for the Damaged files page
+
+Approve the same folders HolyArrs uses as Library folders. If the movies folder sits above the movie library, films cannot be replaced; the plugin checks this and warns on the widget and the page.
+
+Before offering or sending a replacement, the page compares HolyArrs' record of the file with the size and time the plugin judged, so a file that has changed since is left alone.
+
 ## Settings and access
 
 | Setting | Default | |
 |---|---|---|
+| Home widget detail | short | `short` is one line per file, such as `Film.mkv: cut short`. `full` adds every technical reason. The page and `report.txt` always have the full text. |
 | Files checked at once | 2 | 1 to 8. |
 | Hours it may run | all | For example `1-7`, server time. |
+| Check downloads | off | Check finished downloads before import. |
+| Rejections per title | 3 | Then damaged downloads wait in Review. 0 never rejects. |
 
-- Folders: `movies` (and optionally `tv`), read only.
-- Permissions: add a Home widget, and send messages through your Alerts that take plugin messages.
+- Folders: `movies` (and optionally `tv` and `downloads`), read only.
+- Permissions:
+  - `pages.home-widget`, `alerts.webhooks.send`: the Home widget and messages.
+  - `sources.import-check`: answer the check before import (**Can stop imports**).
+  - `pages.add`: the Damaged files page.
+  - `library.read`, `library.change`, `downloads.releases.change`: used by that page's buttons to find the title, search and choose a release.
 - Websites: none.
+
+It checks new and changed files every 6 hours. Damaged files show on the Home widget, in an alert, and in `report.txt` in the plugin's data folder.
 
 ## Build from source
 
 ```bash
-go test ./...
+go test ./...   # the page test also needs node
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o plugin .
 ```
 

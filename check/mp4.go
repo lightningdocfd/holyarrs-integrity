@@ -13,7 +13,10 @@ var be = binary.BigEndian
 // boxes splits a buffer into child boxes; ok is false when a size does not fit.
 func boxes(b []byte) (map[string][][]byte, bool) {
 	m := map[string][][]byte{}
-	for len(b) >= 8 {
+	for count := 0; len(b) >= 8; count++ {
+		if count == 1<<20 { // no real index comes near this, and each box costs memory
+			return m, false
+		}
 		n, h := uint64(be.Uint32(b)), uint64(8)
 		if n == 1 && len(b) >= 16 {
 			n, h = be.Uint64(b[8:]), 16
@@ -64,6 +67,8 @@ type mp4File struct {
 	buf    []byte
 	frames int // video samples seen
 	bulk   bool
+	steps  int64 // samples visited one by one
+	read   int64 // bytes of samples read
 }
 
 type mp4Track struct {
@@ -97,6 +102,14 @@ func (m *mp4File) sound(t *mp4Track, off, n int64) {
 
 // sample checks one sample; false means the file could not be read.
 func (m *mp4File) sample(t *mp4Track, desc int, off, size int64) bool {
+	if m.steps++; m.ctx.Err() != nil {
+		m.r.unknown("stopped")
+		return false
+	}
+	if m.steps > 1<<27 || m.read > 2*m.r.Size+1<<30 { // a crafted index can name the same data without end
+		m.r.unknown("the index lists far more samples than the file holds")
+		return false
+	}
 	t.total++
 	if t.video && !t.spare {
 		m.frames++
@@ -108,6 +121,7 @@ func (m *mp4File) sample(t *mp4Track, desc int, off, size int64) bool {
 	if desc < 0 || desc >= len(t.checks) || t.checks[desc] == nil || size > 64<<20 {
 		return true
 	}
+	m.read += size
 	if int64(cap(m.buf)) < size {
 		m.buf = make([]byte, size)
 	}
@@ -143,6 +157,14 @@ func checkMP4(ctx context.Context, f *os.File, r *Result) {
 		}
 		if r.Size-off < hl {
 			n = 0 // the 64-bit size itself is cut off
+		}
+		if loaded += 32; ctx.Err() != nil { // every box counts, however small
+			r.unknown("stopped")
+			return
+		}
+		if loaded > 64<<20 {
+			r.unknown("index is too large to load")
+			return
 		}
 		name := string(h[4:8])
 		if name == "\x00\x00\x00\x00" && n == r.Size-off {

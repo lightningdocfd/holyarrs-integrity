@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
@@ -32,15 +33,24 @@ var errNotTaken = errors.New("not taken")
 type host struct{ target, token string }
 
 func (h host) send(ctx context.Context, wait time.Duration, method, path string, body any) error {
-	b, err := json.Marshal(body)
-	if err != nil {
-		return err
+	_, _, err := h.do(ctx, wait, method, path, body)
+	return err
+}
+
+// do makes one call and returns the answer's status and body; a nil body sends none.
+func (h host) do(ctx context.Context, wait time.Duration, method, path string, body any) (int, []byte, error) {
+	var b []byte
+	if body != nil {
+		var err error
+		if b, err = json.Marshal(body); err != nil {
+			return 0, nil, err
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, h.target+path, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+h.token)
 	req.Header.Set("Content-Type", "application/json")
@@ -53,7 +63,7 @@ func (h host) send(ctx context.Context, wait time.Duration, method, path string,
 		if !connected {
 			err = fmt.Errorf("%w: %w", errNotTaken, err)
 		}
-		return err
+		return 0, nil, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
@@ -63,9 +73,10 @@ func (h host) send(ctx context.Context, wait time.Duration, method, path string,
 		if res.StatusCode/100 == 3 || res.StatusCode/100 == 4 || res.StatusCode == http.StatusServiceUnavailable {
 			err = fmt.Errorf("%w: %w", errNotTaken, err)
 		}
-		return err
+		return res.StatusCode, nil, err
 	}
-	return nil
+	got, err := io.ReadAll(io.LimitReader(res.Body, 64<<20)) // a big library's title list takes many MB
+	return res.StatusCode, got, err
 }
 
 type row struct {
@@ -79,20 +90,54 @@ type card struct {
 	Rows  []row  `json:"rows"`
 }
 
-// clean fits text into HolyArrs' limits: no angle brackets and at most n characters.
+// oneLine blanks control characters, so a file name cannot pass for a line of its own.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// clean fits text into HolyArrs' limits: one line, no angle brackets and at most n characters.
 func clean(s string, n int) string {
-	r := []rune(strings.NewReplacer("<", "(", ">", ")").Replace(s))
+	return fit(strings.NewReplacer("<", "(", ">", ")").Replace(oneLine(s)), n)
+}
+
+func fit(s string, n int) string {
+	r := []rune(s)
 	if len(r) > n {
 		r = append(r[:n-1], '…')
 	}
 	return string(r)
 }
 
+// shorts maps words in a reason to a short phrase; the first that matches any reason wins.
+var shorts = []struct{ find, say string }{
+	{"(cut short)", "cut short"}, {"file is cut off", "cut short"}, {"header is cut off", "cut short"}, {": unexpected EOF", "cut short"}, {"media ends at", "cut short"}, {"overruns the file", "cut short"},
+	{"frames are missing", "frames missing"}, {"frames are present", "frames missing"}, {"outside the media data", "frames missing"},
+	{"damaged from", "damaged partway"}, {"cannot read past", "damaged partway"},
+	{"zero bytes", "blank gaps"},
+	{"frames are broken", "broken video"}, {"do not look like the rest", "broken video"}, {"picture data", "broken video"}, {"forbidden bit", "broken video"},
+	{"header is not that of", "not a readable video"}, {"cannot parse", "not a readable video"}, {"no index", "not a readable video"},
+	{"no video", "not a readable video"}, {"no tracks", "not a readable video"}, {"no streams", "not a readable video"},
+}
+
+func short(reasons []string) string {
+	for _, s := range shorts {
+		if slices.ContainsFunc(reasons, func(r string) bool { return strings.Contains(r, s.find) }) {
+			return s.say
+		}
+	}
+	return "damaged"
+}
+
 // publish shows the results on the Home widget and alerts once about each newly damaged file.
-// The caller holds s.mu or is the only goroutine.
-func (s *scanner) publish(ctx context.Context) {
+// The caller holds s.mu or is the only goroutine. It returns true when HolyArrs was not ready for the widget.
+func (s *scanner) publish(ctx context.Context) (retry bool) {
 	if s.host.target == "" || ctx.Err() != nil {
-		return
+		return false
 	}
 	var bad []record
 	judged := 0
@@ -112,21 +157,35 @@ func (s *scanner) publish(ctx context.Context) {
 		Text:  "damaged files",
 		Sub:   fmt.Sprintf("%d files checked", judged),
 	}}}
-	shown := min(len(bad), widgetRows-1)
+	for _, n := range s.notes {
+		c.Rows = append(c.Rows, row{Text: clean(n, 200)})
+	}
+	room := widgetRows - len(c.Rows)
+	shown := min(len(bad), room)
 	if len(bad) > shown {
 		shown-- // leave a row to say how many more there are
 	}
 	for _, r := range bad[:shown] {
-		c.Rows = append(c.Rows, row{Text: clean(filepath.Base(r.Path), 200), Sub: clean(strings.Join(r.Reasons, "; "), 200)})
+		line := row{Text: clean(filepath.Base(r.Path), 200), Sub: clean(strings.Join(r.Reasons, "; "), 200)}
+		if !s.fullDetails {
+			why := short(r.Reasons)
+			line = row{Text: clean(filepath.Base(r.Path), 198-len(why)) + ": " + why}
+		}
+		c.Rows = append(c.Rows, line)
 	}
 	if n := len(bad) - shown; n > 0 {
 		c.Rows = append(c.Rows, row{Text: fmt.Sprintf("and %d more, listed in report.txt", n)})
 	}
-	if err := s.host.send(ctx, 3*time.Second, http.MethodPut, "/api/v1/plugin-hooks/home-widget", c); err != nil {
+	status, _, err := s.host.do(ctx, 3*time.Second, http.MethodPut, "/api/v1/plugin-hooks/home-widget", c)
+	if err != nil {
 		log.Printf("home widget: %v", err)
 	}
 	s.alert(ctx, bad)
+	return err != nil && (status == 0 || status == http.StatusServiceUnavailable)
 }
+
+// alertKey is a path as JSON keeps it, which replaces bytes that are not UTF-8.
+func alertKey(path string) string { return string([]rune(path)) }
 
 func (s *scanner) alert(ctx context.Context, bad []record) {
 	path := filepath.Join(s.data, alertedName)
@@ -137,16 +196,17 @@ func (s *scanner) alert(ctx context.Context, bad []record) {
 		}
 	}
 	now := map[string]int64{}
-	for p, at := range before { // remember files that cannot be judged just now
-		if s.records[p].Status == check.Unknown {
-			now[p] = at
+	for p, r := range s.records { // remember files that cannot be judged just now
+		if at, ok := before[alertKey(p)]; ok && r.Status == check.Unknown {
+			now[alertKey(p)] = at
 		}
 	}
 	var fresh []string
 	for _, r := range bad {
-		now[r.Path] = r.ModTime
-		if at, ok := before[r.Path]; !ok || at != r.ModTime {
-			fresh = append(fresh, filepath.Base(r.Path))
+		key := alertKey(r.Path)
+		now[key] = r.ModTime
+		if at, ok := before[key]; !ok || at != r.ModTime {
+			fresh = append(fresh, clean(filepath.Base(r.Path), 255))
 		}
 	}
 	if len(fresh) == 0 {
@@ -156,7 +216,7 @@ func (s *scanner) alert(ctx context.Context, bad []record) {
 	if n := len(fresh) - 10; n > 0 {
 		text += fmt.Sprintf("\nand %d more", n)
 	}
-	msg := map[string]string{"subject": fmt.Sprintf("Damaged video files: %d new", len(fresh)), "text": clean(text, 1000)}
+	msg := map[string]string{"subject": fmt.Sprintf("Damaged video files: %d new", len(fresh)), "text": fit(text, 1000)}
 	// Saved before sending: a slow or half-delivered message must not repeat.
 	if err := saveAlerted(path, now); err != nil {
 		log.Printf("alert list: %v", err)

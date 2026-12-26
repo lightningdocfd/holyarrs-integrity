@@ -33,16 +33,24 @@ type Result struct {
 	Notes   []string `json:"notes,omitempty"`
 }
 
+// clip shortens text taken from a file, which may be of any length.
+func clip(s string) string {
+	if len(s) > 500 {
+		return strings.ToValidUTF8(s[:500], "") + "…"
+	}
+	return s
+}
+
 func (r *Result) bad(format string, a ...any) {
 	r.Status = Bad
 	if len(r.Reasons) < 8 {
-		r.Reasons = append(r.Reasons, fmt.Sprintf(format, a...))
+		r.Reasons = append(r.Reasons, clip(fmt.Sprintf(format, a...)))
 	}
 }
 
 func (r *Result) note(format string, a ...any) {
 	if len(r.Notes) < 8 {
-		r.Notes = append(r.Notes, fmt.Sprintf(format, a...))
+		r.Notes = append(r.Notes, clip(fmt.Sprintf(format, a...)))
 	}
 }
 
@@ -102,6 +110,7 @@ func isMP4Box(name string) bool {
 func File(ctx context.Context, path string) (res Result) {
 	res = Result{Path: path, Status: OK}
 	defer res.recovered()
+	defer func() { res.Codec = clip(res.Codec) }()
 	f, err := os.Open(path)
 	if err != nil {
 		res.unknown("open: %v", err)

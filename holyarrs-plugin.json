@@ -1,18 +1,20 @@
 {
   "id": "integrity",
   "name": "Integrity Check",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "lightningdocfd",
-  "description": "Finds damaged video files by checking their structure. Reports only.",
-  "long_description": "Reads every video in the folders you approve and reports files that are cut off, have holes or broken frames, or are not video at all. It does not decode pictures, so some damage can slip through. It never changes or deletes anything. Damaged files show on a Home widget, in alerts and in report.txt in the plugin's data folder.",
+  "description": "Finds damaged video files, can check downloads before import and helps you find a new copy.",
+  "long_description": "Reads every video in your library folders and reports files that are cut off, have holes or broken frames, or are not video at all. It does not decode pictures, so some damage can slip through. If you turn on Check downloads and give it your download folder, it also checks each finished download before import and turns damaged ones down. The Damaged files page searches for a new copy of a damaged file and replaces it only when you press twice. The plugin never changes or deletes a file itself.",
   "how_it_works": [
     "Approve a movies folder and, if you like, a tv folder.",
     "It checks new and changed files every 6 hours.",
-    "Damaged files show on Home and are sent to Alerts that take plugin messages."
+    "Damaged files show on Home and are sent to Alerts that take plugin messages.",
+    "Optional: add your download folder and turn on Check downloads to stop damaged downloads at import.",
+    "Open Damaged files and press Find a new copy to replace one."
   ],
   "category": "Library",
   "licence": "MIT",
-  "min_app_version": "1.3.0",
+  "min_app_version": "1.4.0",
   "access": {
     "hosts": [],
     "folders": [
@@ -27,11 +29,22 @@
         "mode": "read",
         "why": "To check your show files.",
         "required": false
+      },
+      {
+        "name": "downloads",
+        "mode": "read",
+        "why": "Optional: the folder your download clients save into, to check downloads before import.",
+        "required": false
       }
     ],
     "actions": [
       "pages.home-widget",
-      "alerts.webhooks.send"
+      "alerts.webhooks.send",
+      "library.read",
+      "library.change",
+      "downloads.releases.change",
+      "sources.import-check",
+      "pages.add"
     ]
   },
   "settings": [
@@ -43,15 +56,37 @@
       "help": "1 to 8. More is faster and busier on the disks."
     },
     {
+      "key": "widget_details",
+      "label": "Home widget detail",
+      "type": "select",
+      "options": ["short", "full"],
+      "default": "short",
+      "help": "short is one line per file. full gives every technical reason."
+    },
+    {
       "key": "hours",
       "label": "Hours it may run",
       "type": "text",
       "default": "all",
       "help": "all, or a window such as 1-7 in 24-hour time."
+    },
+    {
+      "key": "check_downloads",
+      "label": "Check downloads",
+      "type": "toggle",
+      "default": "false",
+      "help": "Checks finished downloads before import and turns damaged ones down. Needs the downloads folder."
+    },
+    {
+      "key": "max_rejects",
+      "label": "Rejections per title",
+      "type": "number",
+      "default": "3",
+      "help": "After this many, the next damaged download waits in Review instead."
     }
   ],
   "icon_file": "icon.svg",
-  "whats_new": "Checks frames of many more codecs, fragmented MP4 and raw streams. Every file is checked again once.",
+  "whats_new": "Can check downloads before import (off until you turn it on), and a new Damaged files page finds a new copy when you press a button.",
   "developers": [
     "lightningdocfd"
   ],
