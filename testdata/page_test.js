@@ -214,7 +214,9 @@ async function main() {
     assert.strictEqual(p.list.all("Find a new copy")[0].disabled, false);
     return p;
   };
-  await none(movie({}, [release(13, 1, { reasons: refused("better.lower_step") })]), "Nothing suitable");
+  await none(movie({}, [release(13, 1, { reasons: refused("better.lower_step") })]), "Nothing suitable was found. HolyArrs lists 1 that cannot be offered here");
+  q = await none(movie({}, []), "Nothing suitable was found.");
+  assert.ok(!q.text().includes("HolyArrs lists"), q.text());
   q = await none(movie(), "No title in HolyArrs", { ...film, places: [{ folder: "movies", path: "Qqq (1950)/a.mkv" }] });
   assert.strictEqual(q.posts().length, 0);
   q = await none(movie(), "has changed since", { ...film, size: 1 }); // same path, another file
@@ -246,6 +248,22 @@ async function main() {
   assert.strictEqual(p.posts().length, before);
   assert.ok(p.text().includes("already running"), p.text());
 
+  // HolyArrs took the choice, but the downloader did not get it, or has not yet
+  for (const [answer, want, again] of [[{ warnings: [], not_sent: "the link leads nowhere" }, "did not get it: the link leads nowhere", true],
+    [{ warnings: [], sending: true }, "still sending", false]]) {
+    p = page([film], movie({}, [release(12, 2)], { "POST /api/v1/releases/12/choose": [200, answer] }));
+    await p.press("Find a new copy");
+    await p.press("Use this one");
+    await p.press("Replace the damaged file with this");
+    assert.ok(p.text().includes(want) && !p.text().includes("Sent to your downloader"), p.text());
+    assert.strictEqual(p.list.all("Find a new copy")[0].disabled, !again);
+  }
+
+  // a list too big for the page arrives as success with no body
+  await none({ ...movie(), "GET /api/v1/titles": [200, null] }, "too big for this page");
+  const tooBig = (kind, titles) => (m) => [200, m.path.endsWith("?kind=" + kind) ? null : { titles }];
+  await none({ ...movie(), "GET /api/v1/titles": tooBig("movie", [{ id: 6, kind: "show", name: "Film", year: 1990 }]), "GET /api/v1/titles/6/episodes": [200, { episodes: [] }] }, "too big for this page");
+
   // shows: found by name, confirmed by plugin_file; a file holding two episodes is left alone
   const ep = { name: "S01E01.mkv", paths: ["/media/tv/Show (US)/S01E01.mkv"], places: [{ folder: "tv", path: "Show (US)/S01E01.mkv" }], reasons: "holes", size: 5 };
   const at = { id: 21, version_id: 1, state: "in_library", file_id: 7, plugin_file: { folder: "tv", path: "Show (US)/S01E01.mkv" }, file: { RelativePath: "" } };
@@ -255,7 +273,11 @@ async function main() {
     "GET /api/v1/titles/8/releases": [200, { releases: [release(30, 1, { slot_id: 20, slot_ids: [20, 21], episode: "S01 (10 episodes)" })] }],
     "POST /api/v1/titles/8/search": [202, { job_ids: [2] }],
   });
-  p = page([ep], show([{ id: 1, slots: [{ id: 20 }] }, { id: 2, slots: [at] }]));
+  const episodes = [{ id: 1, slots: [{ id: 20 }] }, { id: 2, slots: [at] }];
+  p = page([ep], { ...show(episodes), "GET /api/v1/titles": tooBig("movie", show([])["GET /api/v1/titles"][1].titles) });
+  await p.press("Find a new copy");
+  assert.strictEqual(p.list.all("Use this one").length, 1, "too many movies hid a show: " + p.text());
+  p = page([ep], show(episodes));
   await p.press("Find a new copy");
   assert.deepStrictEqual({ ...p.posts()[0].body }, { slot_id: 21, choose: false });
   assert.strictEqual(p.list.all("Use this one").length, 1);

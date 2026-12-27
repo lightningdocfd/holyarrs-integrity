@@ -52,8 +52,8 @@ func TestAlertOddNames(t *testing.T) {
 func TestReportKeepsNamesOnOneLine(t *testing.T) {
 	r := badRecord("/m/a\nCould not be judged:\n/m/b.mkv")
 	s := &scanner{data: t.TempDir(), records: map[string]record{r.Path: r}}
-	if err := s.report(context.Background()); err != nil {
-		t.Fatal(err)
+	if s.report(context.Background()); s.saveErr != nil {
+		t.Fatal(s.saveErr)
 	}
 	b, _ := os.ReadFile(filepath.Join(s.data, reportName))
 	if strings.Count(string(b), "\nCould not be judged:\n") != 1 {

@@ -11,7 +11,10 @@ import (
 )
 
 // testMKV is 100 one-second clusters under a header declaring 100 s.
-func testMKV() []byte {
+func testMKV() []byte { return testMKVWith(nil) }
+
+// testMKVWith adds elements after the clusters.
+func testMKVWith(extra []byte) []byte {
 	dur := binary.BigEndian.AppendUint64(nil, math.Float64bits(100_000))
 	body := cat(
 		el(0x1549A966, u(0x2AD7B1, 1_000_000), el(0x4489, dur)),
@@ -21,7 +24,7 @@ func testMKV() []byte {
 		block := cat([]byte{0x81, 0, 0, 0x80}, []byte(strings.Repeat("x", 500)))
 		body = cat(body, el(0x1F43B675, u(0xE7, i*1000), el(0xA3, block)))
 	}
-	return cat(el(0x1A45DFA3, el(0x4282, []byte("matroska"))), el(0x18538067, body))
+	return cat(el(0x1A45DFA3, el(0x4282, []byte("matroska"))), el(0x18538067, body, extra))
 }
 
 func mkvReasons(t *testing.T, data []byte) string {

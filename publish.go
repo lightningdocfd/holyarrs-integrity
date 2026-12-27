@@ -24,6 +24,10 @@ import (
 const (
 	alertedName = "alerted.json"
 	widgetRows  = 20 // the most rows a Home widget card takes
+
+	// alertWait outlasts HolyArrs' own tries: up to five minutes for each alert service that is down, one
+	// after another. Hanging up sooner also ends the message to the services after it.
+	alertWait = 15 * time.Minute
 )
 
 // errNotTaken marks a message HolyArrs did not take, so sending it again cannot repeat it.
@@ -139,7 +143,16 @@ func (s *scanner) publish(ctx context.Context) (retry bool) {
 	if s.host.target == "" || ctx.Err() != nil {
 		return false
 	}
-	var bad []record
+	bad, retry := s.widget(ctx)
+	s.alert(ctx, bad)
+	return retry
+}
+
+// widget shows the results on the Home widget and returns the damaged files, newest findings first.
+func (s *scanner) widget(ctx context.Context) (bad []record, retry bool) {
+	if s.host.target == "" || ctx.Err() != nil {
+		return nil, false
+	}
 	judged := 0
 	for _, p := range slices.Sorted(maps.Keys(s.records)) {
 		r := s.records[p]
@@ -180,8 +193,7 @@ func (s *scanner) publish(ctx context.Context) (retry bool) {
 	if err != nil {
 		log.Printf("home widget: %v", err)
 	}
-	s.alert(ctx, bad)
-	return err != nil && (status == 0 || status == http.StatusServiceUnavailable)
+	return bad, err != nil && (status == 0 || status == http.StatusServiceUnavailable)
 }
 
 // alertKey is a path as JSON keeps it, which replaces bytes that are not UTF-8.
@@ -222,7 +234,7 @@ func (s *scanner) alert(ctx context.Context, bad []record) {
 		log.Printf("alert list: %v", err)
 		return
 	}
-	err := s.host.send(ctx, 30*time.Second, http.MethodPost, "/api/v1/plugin-hooks/notify", msg)
+	err := s.host.send(ctx, alertWait, http.MethodPost, "/api/v1/plugin-hooks/notify", msg)
 	if err == nil {
 		return
 	}

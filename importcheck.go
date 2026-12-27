@@ -20,6 +20,10 @@ import (
 
 const rejectsName = "rejects.json"
 
+// listMax is the most files HolyArrs names, side files included. The rest of a bigger pack cannot be told
+// from its neighbours, so it is left to the library scan.
+const listMax = 100
+
 var episodeTag = regexp.MustCompile(`(?i)s\d{1,2}(?:[ ._-]?e\d{1,3})+`)
 
 // sampleName finds samples, which HolyArrs does not import.
@@ -128,6 +132,7 @@ func (c *importChecker) ask(ctx context.Context, p importPayload) verdict {
 			log.Printf("import check: import_files: %v", err)
 		}
 	}
+	full := len(list) >= listMax || p.ImportFiles == nil && len(p.Files) >= listMax
 	var files []target
 	for _, f := range list {
 		if t, ok := c.resolve(f); ok {
@@ -152,6 +157,9 @@ func (c *importChecker) ask(ctx context.Context, p importPayload) verdict {
 		child, cancel := context.WithCancel(ctx)
 		run = &importRun{sig: sig.String(), cancel: cancel, now: verdict{"wait", "waiting to check for damage"}}
 		c.runs[p.DownloadID] = run
+		if full {
+			log.Printf("import check: download %d may have more files than HolyArrs names; those are not checked before import", p.DownloadID)
+		}
 		go c.run(child, run, p, files)
 	}
 	return run.now
@@ -181,7 +189,7 @@ func (c *importChecker) run(ctx context.Context, run *importRun, p importPayload
 		return
 	}
 	key := strings.ToLower(p.Kind + "|" + p.Title)
-	var clean []string // episode tags of the files found sound
+	var sound []string // episode tags of the files found sound
 	allOK := true
 	for i, f := range files {
 		c.set(run, verdict{"wait", fmt.Sprintf("checking for damage, file %d of %d", i+1, len(files))})
@@ -206,10 +214,10 @@ func (c *importChecker) run(ctx context.Context, run *importRun, p importPayload
 			return
 		}
 		allOK = allOK && res.Status == check.OK
-		clean = append(clean, episode)
+		sound = append(sound, episode)
 	}
 	if allOK {
-		c.forget(key, p.Kind == "movie", clean)
+		c.forget(key, p.Kind == "movie", sound)
 	}
 	c.set(run, verdict{Answer: "pass"})
 }

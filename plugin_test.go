@@ -116,8 +116,8 @@ func TestFolders(t *testing.T) {
 		s.records[p] = r
 		break
 	}
-	if err := s.report(context.Background()); err != nil {
-		t.Fatal(err)
+	if s.report(context.Background()); s.saveErr != nil {
+		t.Fatal(s.saveErr)
 	}
 	if b, _ := os.ReadFile(filepath.Join(data, reportName)); !strings.Contains(string(b), "why not") {
 		t.Fatalf("unjudged files not listed: %s", b)

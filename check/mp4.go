@@ -133,12 +133,15 @@ func (m *mp4File) sample(t *mp4Track, desc int, off, size int64) bool {
 	return true
 }
 
+// maxJumps is how many damaged stretches of a fragmented file are passed over before the rest is left unread.
+const maxJumps = 8
+
 func checkMP4(ctx context.Context, f *os.File, r *Result) {
 	m := &mp4File{ctx: ctx, f: f, r: r}
 	var moov []byte
 	var moofs []moof
 	var sidx float64
-	loaded, short := int64(0), int64(0)
+	loaded, short, jumps := int64(0), int64(0), 0
 	for off := int64(0); off < r.Size; {
 		var h [16]byte
 		if r.Size-off < 8 {
@@ -178,6 +181,9 @@ func checkMP4(ctx context.Context, f *os.File, r *Result) {
 			}
 			if next > 0 {
 				r.bad("damaged from byte %d: the file carries on at byte %d, so replace it", off, next)
+				if jumps++; jumps == maxJumps { // each one reads up to 1 MB, and the verdict stands
+					break
+				}
 				off = next
 				continue
 			}

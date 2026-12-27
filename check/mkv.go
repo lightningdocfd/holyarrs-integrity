@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gravity-zero/mkvgo/mkv"
 	"github.com/gravity-zero/mkvgo/mkv/reader"
@@ -25,8 +26,73 @@ func readerLimit(err error, size int64) bool {
 	return bad == nil && n <= size
 }
 
+const (
+	// indexLimit is the most index and tag data read from one MKV. Real files need far less before their
+	// tracks are known, and nothing after them is used. Some of it takes 200 times its size once read, which
+	// could use up the plugin's memory.
+	indexLimit = 1 << 20
+
+	maxTracks = 1000    // tracks one file may hold, and unknown ones its blocks may name
+	maxEmpty  = 1 << 20 // empty blocks; seven bytes can claim 256 of them, which takes hours to walk
+)
+
+var (
+	errIndexTooLarge = errors.New("index is too large to load")
+	errStrays        = errors.New("blocks name too many tracks that do not exist")
+
+	loading sync.Mutex // one index at a time, as a crafted one still takes much memory
+)
+
+// indexReader shows the MKV reader the end of the file once it has read indexLimit bytes. The reader
+// then returns what it has, and the walk over the blocks judges the rest.
+type indexReader struct {
+	f    *os.File // not embedded, as the reader goes around Read when it finds ReadAt
+	left int
+}
+
+func (i *indexReader) Read(p []byte) (int, error) {
+	if len(p) < 2 || len(p) > 7 { // else the rest of a number already begun, which must not look cut off
+		if i.left <= 0 {
+			return 0, io.EOF
+		}
+		p = p[:min(len(p), i.left)]
+	}
+	n, err := i.f.Read(p)
+	i.left -= n
+	return n, err
+}
+
+func (i *indexReader) Seek(offset int64, whence int) (int64, error) { return i.f.Seek(offset, whence) }
+
+// walkReader ends a walk that was stopped, or that meets blocks of ever more unknown tracks, which the
+// block reader counts one by one without returning.
+type walkReader struct {
+	ctx context.Context
+	f   *os.File
+	br  *reader.BlockReader
+}
+
+func (w *walkReader) Read(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if w.br != nil && len(w.br.UndeclaredBlocks()) > maxTracks {
+		return 0, errStrays
+	}
+	return w.f.Read(p)
+}
+
+func (w *walkReader) Seek(offset int64, whence int) (int64, error) { return w.f.Seek(offset, whence) }
+
 func checkMKV(ctx context.Context, f *os.File, r *Result) {
-	c, err := reader.OpenWithFS(ctx, f.Name(), mkv.FSFrom(nil), reader.WithoutAttachmentData())
+	in := &indexReader{f: f, left: indexLimit}
+	loading.Lock()
+	c, err := reader.Read(ctx, in, f.Name(), reader.WithoutAttachmentData())
+	loading.Unlock()
+	if in.left <= 0 && (err != nil || len(c.Tracks) == 0) || err == nil && len(c.Tracks) > maxTracks {
+		r.unknown("%v", errIndexTooLarge)
+		return
+	}
 	if err != nil {
 		if ioFailure(err) || readerLimit(err, r.Size) {
 			r.unknown("read: %v", err)
@@ -35,10 +101,16 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		}
 		return
 	}
+	c.Cues, c.Tags, c.Chapters, c.Attachments = nil, nil, nil, nil // not used, and large in some files
 	if c.ResyncedBytes > 0 {
 		r.bad("%d unreadable bytes between elements", c.ResyncedBytes)
 	}
-	br, err := reader.NewBlockReader(f, c.Info.TimecodeScale)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		r.unknown("read: %v", err)
+		return
+	}
+	walk := &walkReader{ctx: ctx, f: f}
+	br, err := reader.NewBlockReader(walk, c.Info.TimecodeScale)
 	if err != nil {
 		if ioFailure(err) {
 			r.unknown("read: %v", err)
@@ -48,6 +120,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		return
 	}
 	br.SetKnownTracks(c.Tracks)
+	walk.br = br
 
 	type video struct {
 		check  func([]byte) error
@@ -100,7 +173,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		return
 	}
 
-	var lastMs, lastByte, frames int64
+	var lastMs, lastByte, frames, empty int64
 	var buf []byte
 	reachedEnd := true // false when the walk stopped with media still unread
 	for {
@@ -113,7 +186,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 			break
 		}
 		if err != nil {
-			if ioFailure(err) || readerLimit(err, r.Size) {
+			if ioFailure(err) || readerLimit(err, r.Size) || errors.Is(err, errStrays) {
 				for _, v := range videos {
 					v.tally.report(r)
 				}
@@ -131,6 +204,12 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 				r.bad("cannot read past %d s: %v", lastMs/1000, err)
 			}
 			break
+		}
+		if len(blk.Data) == 0 {
+			if empty++; empty > maxEmpty {
+				r.unknown("too many empty blocks")
+				return
+			}
 		}
 		lastMs, lastByte = max(lastMs, blk.Timecode+blk.Duration), max(lastByte, blk.DataOffset+blk.Size)
 		v, ok := videos[blk.TrackNumber]
