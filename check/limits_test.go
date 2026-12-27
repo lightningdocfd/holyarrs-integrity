@@ -3,6 +3,7 @@ package check
 import (
 	"bytes"
 	"context"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -96,6 +97,49 @@ func TestHugeMKVIndex(t *testing.T) {
 	}
 }
 
+// A few bytes can stand for a whole track, an unknown track or 256 empty frames.
+func TestCountlessMKVParts(t *testing.T) {
+	good := testMKV()
+	head, info := el(0x1A45DFA3, el(0x4282, []byte("matroska"))), el(0x1549A966, u(0x2AD7B1, 1_000_000))
+	track := el(0xAE, u(0xD7, 1), u(0x73C5, 1), u(0x83, 1), el(0x86, []byte("V_TEST")))
+	block := el(0x1F43B675, u(0xE7, 0), el(0xA3, []byte{0x81, 0, 0, 0x80, 1, 2, 3}))
+	var strays []byte
+	for i := range uint32(200_000) {
+		strays = append(strays, el(0xA3, cat(w(0x10000000+i), []byte{0, 0, 0x80, 0}))...)
+	}
+	for name, body := range map[string][]byte{
+		"tracks": cat(info, el(0x1654AE6B, track, bytes.Repeat(el(0xAE, u(0xD7, 2)), 50_000)), good[len(head):], block),
+		"strays": cat(info, el(0x1654AE6B, track), block, el(0x1F43B675, strays), block),
+		"laced":  cat(info, el(0x1654AE6B, track), block, el(0x1F43B675, bytes.Repeat(el(0xA3, []byte{0x81, 0, 0, 0x84, 0xff}), 1<<20))),
+	} {
+		start := time.Now()
+		if r := quickly(t, name+".mkv", cat(head, el(0x18538067, body))); r.Status != Unknown {
+			t.Errorf("%s: %s %v %v", name, r.Status, r.Reasons, r.Notes)
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("%s took %s", name, took)
+		}
+	}
+}
+
+// Wherever the limit falls, even inside an element's header, it must not look like damage.
+func TestMKVIndexLimitInsideAHeader(t *testing.T) {
+	head, info := el(0x1A45DFA3, el(0x4282, []byte("matroska"))), el(0x1549A966, u(0x2AD7B1, 1_000_000))
+	tracks := el(0x1654AE6B, el(0xAE, u(0xD7, 1), u(0x73C5, 1), u(0x83, 1), el(0x86, []byte("V_TEST"))))
+	cluster := el(0x1F43B675, u(0xE7, 0), el(0xA3, bytes.Repeat([]byte{0x81}, 24)))
+	clusters := bytes.Repeat(cluster, 2*indexLimit/12)
+	for width := 1; width <= 8; width++ { // of one cluster's size, which moves the limit along
+		size := be.AppendUint64(nil, uint64(len(cluster)-12)|1<<(7*width))[8-width:]
+		short := cat(cluster[:4], size, cluster[12:])
+		if r := quickly(t, "a.mkv", cat(head, el(0x18538067, info, tracks, clusters[:5000*len(cluster)], short, clusters))); r.Status != OK {
+			t.Errorf("width %d: %s %v %v", width, r.Status, r.Reasons, r.Notes)
+		}
+	}
+	if r := quickly(t, "late.mkv", cat(head, el(0x18538067, info, clusters, tracks))); r.Status == Bad {
+		t.Errorf("tracks at the end: %v", r.Reasons)
+	}
+}
+
 // Live recordings name no cluster sizes and hold no index, so finding their tracks reads past the limit.
 func TestMKVWithoutIndex(t *testing.T) {
 	const n, size = 200, 60_000
@@ -137,5 +181,20 @@ func TestEndlessFalseFragments(t *testing.T) {
 	}
 	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("took %s", took)
+	}
+}
+
+// A damaged file can point outside itself. That is no fault of the disk.
+func TestSeekOutsideTheFileIsDamage(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(-1, io.SeekStart); err == nil || ioFailure(err) {
+		t.Errorf("seek: %v", err)
+	}
+	f.Close()
+	if _, err := f.Read(make([]byte, 1)); !ioFailure(err) {
+		t.Errorf("read: %v", err)
 	}
 }

@@ -64,7 +64,8 @@ func (r *Result) unknown(format string, a ...any) {
 // ioFailure reports whether err is the disk or mount failing rather than the file being wrong.
 func ioFailure(err error) bool {
 	var pe *fs.PathError
-	return errors.As(err, &pe) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	return errors.As(err, &pe) && pe.Op != "seek" || // a file that points outside itself fails a seek too
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // recovered turns a checker crash into a note and keeps a verdict already reached.

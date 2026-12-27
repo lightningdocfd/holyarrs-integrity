@@ -132,6 +132,7 @@ func (c *importChecker) ask(ctx context.Context, p importPayload) verdict {
 			log.Printf("import check: import_files: %v", err)
 		}
 	}
+	full := len(list) >= listMax || p.ImportFiles == nil && len(p.Files) >= listMax
 	var files []target
 	for _, f := range list {
 		if t, ok := c.resolve(f); ok {
@@ -156,6 +157,9 @@ func (c *importChecker) ask(ctx context.Context, p importPayload) verdict {
 		child, cancel := context.WithCancel(ctx)
 		run = &importRun{sig: sig.String(), cancel: cancel, now: verdict{"wait", "waiting to check for damage"}}
 		c.runs[p.DownloadID] = run
+		if full {
+			log.Printf("import check: download %d may have more files than HolyArrs names; those are not checked before import", p.DownloadID)
+		}
 		go c.run(child, run, p, files)
 	}
 	return run.now
@@ -183,9 +187,6 @@ func (c *importChecker) run(ctx context.Context, run *importRun, p importPayload
 		defer func() { <-c.turn }()
 	case <-ctx.Done():
 		return
-	}
-	if len(p.Files) >= listMax {
-		log.Printf("import check: download %d has more files than HolyArrs names, so some are not checked before import", p.DownloadID)
 	}
 	key := strings.ToLower(p.Kind + "|" + p.Title)
 	var sound []string // episode tags of the files found sound

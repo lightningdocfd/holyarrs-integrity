@@ -90,7 +90,7 @@ func (s *scanner) setNotes() {
 	if s.filmsElsewhere {
 		notes = append(notes, "Films cannot be replaced: for movies, approve the folder HolyArrs uses as its movie library.")
 	}
-	if s.unsaved {
+	if s.saveErr != nil {
 		notes = append(notes, "Results cannot be saved: check that the disk with HolyArrs' config folder is not full or read-only.")
 	}
 	if s.checkDownloads && s.downloads == "" {

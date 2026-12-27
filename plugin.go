@@ -27,7 +27,7 @@ const rulesVersion = 3
 const (
 	settle      = 10 * time.Minute // files newer than this may still be copying
 	passEvery   = 6 * time.Hour
-	retryEvery  = 10 * time.Minute // after a pass that could not save its results
+	retryEvery  = 10 * time.Minute // while results cannot be saved
 	resultsName = "results.jsonl"
 	reportName  = "report.txt"
 
@@ -48,9 +48,12 @@ type record struct {
 
 type scanner struct {
 	checkDownloads bool
-	notes          []string // folder mistakes, guarded by recMu
-	filmsElsewhere bool     // the last folder check that worked found no film in place
-	unsaved        bool     // the last try could not save the results
+	notes          []string  // folder mistakes, guarded by recMu
+	filmsElsewhere bool      // the last folder check that worked found no film in place
+	saveErr        error     // why results cannot be saved just now
+	tried          time.Time // when saving was last tried
+	retry          time.Duration
+	out            *os.File // the results file, a line for each finished check
 	head           string   // the totals last written to the log
 	fullDetails    bool     // the widget shows every reason instead of a short phrase
 	data           string
@@ -94,7 +97,7 @@ func inWindow(hour, from, to int) bool {
 }
 
 func newScanner(getenv func(string) string) (*scanner, error) {
-	s := &scanner{data: getenv("HOLYARRS_PLUGIN_DATA"), jobs: 2, records: map[string]record{}}
+	s := &scanner{data: getenv("HOLYARRS_PLUGIN_DATA"), jobs: 2, retry: retryEvery, records: map[string]record{}}
 	err := json.Unmarshal([]byte(getenv("HOLYARRS_PLUGIN_FOLDERS")), &s.folders)
 	s.approved = maps.Clone(s.folders)
 	s.downloads = s.folders[downloadsName]
@@ -222,8 +225,13 @@ func (s *scanner) waitForHours(ctx context.Context) bool {
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(time.Minute):
+		case <-time.After(min(time.Minute, s.retry)):
 		}
+		s.mu.Lock()
+		if s.saveAgain(ctx) {
+			s.publish(ctx)
+		}
+		s.mu.Unlock()
 	}
 	return ctx.Err() == nil
 }
@@ -268,18 +276,7 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	})
 	s.recMu.Unlock()
 	// Without a place to save, files are still checked and kept in memory.
-	var out *os.File
-	var writeErr error
-	start := func() { // the caller holds s.mu or is the only goroutine
-		out.Close() // harmless when none is open
-		writeErr = s.saveAll()
-		var err error
-		out, err = os.OpenFile(filepath.Join(s.data, resultsName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-		writeErr = errors.Join(writeErr, err)
-		s.setUnsaved(ctx, writeErr != nil)
-	}
-	start()
-	defer func() { out.Close() }()
+	s.saveAll(ctx)
 
 	var todo []string
 	for _, p := range slices.Sorted(maps.Keys(files)) {
@@ -294,12 +291,6 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	paths := make(chan string)
 	var wg sync.WaitGroup
 	var checked int
-	failed := func(err error) { // the caller holds s.mu
-		if err != nil {
-			writeErr = err
-			s.setUnsaved(ctx, true) // a scan can take hours, so it is said at once
-		}
-	}
 	for range s.jobs {
 		wg.Go(func() {
 			for p := range paths {
@@ -313,9 +304,9 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 				line, err := json.Marshal(r)
 				s.mu.Lock()
 				if err == nil {
-					_, err = out.Write(append(line, '\n'))
+					_, err = s.out.Write(append(line, '\n'))
 				}
-				failed(err)
+				s.failed(ctx, err)
 				s.recMu.Lock()
 				s.records[p] = r
 				s.recMu.Unlock()
@@ -326,12 +317,9 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 				if checked%100 == 0 {
 					log.Printf("checked %d of %d", checked, len(todo))
 					s.widget(ctx) // no alert yet: a first scan would send one for every hundred files
-					if writeErr != nil {
-						start() // the disk may have room again
-					} else {
-						failed(s.writeReport())
-					}
+					s.failed(ctx, s.writeReport())
 				}
+				s.saveAgain(ctx)
 				s.mu.Unlock()
 			}
 		})
@@ -339,11 +327,8 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	for _, p := range todo {
 		if !inWindow(time.Now().Hour(), s.from, s.to) {
 			s.mu.Lock()
-			err := s.report(ctx) // show what is known while paused
+			s.report(ctx) // show what is known while paused
 			s.mu.Unlock()
-			if err != nil {
-				log.Print(err)
-			}
 		}
 		if !s.waitForHours(ctx) {
 			break
@@ -352,10 +337,11 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	}
 	close(paths)
 	wg.Wait()
-	if writeErr != nil {
-		start()
+	if s.saveErr != nil {
+		s.saveAll(ctx)
 	}
-	return checked, errors.Join(writeErr, s.report(ctx))
+	s.report(ctx)
+	return checked, s.saveErr
 }
 
 // save rewrites the results file with one line per known file.
@@ -372,13 +358,49 @@ func (s *scanner) save() error {
 	return replaceFile(filepath.Join(s.data, resultsName), b.String())
 }
 
-func (s *scanner) saveAll() error { return errors.Join(s.save(), s.writeReport()) }
+// saveAll writes everything known, and starts the results file anew for the checks to come. It and the
+// three below are for the caller that holds s.mu or is the only goroutine.
+func (s *scanner) saveAll(ctx context.Context) {
+	s.out.Close() // harmless when none is open
+	err := errors.Join(s.save(), s.writeReport())
+	var openErr error
+	s.out, openErr = os.OpenFile(filepath.Join(s.data, resultsName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	s.saved(ctx, errors.Join(err, openErr))
+}
+
+// saveAgain tries once more when results could not be saved a while ago, and says whether it tried.
+func (s *scanner) saveAgain(ctx context.Context) bool {
+	if s.saveErr == nil || time.Since(s.tried) < s.retry {
+		return false
+	}
+	s.saveAll(ctx)
+	return true
+}
+
+// failed notes a write that did not work. Only a full save makes up for it.
+func (s *scanner) failed(ctx context.Context, err error) {
+	if err != nil && s.saveErr == nil {
+		s.saved(ctx, err)
+	}
+}
+
+// saved shows or clears the warning at once, as a scan can take hours. Every later widget carries it too.
+func (s *scanner) saved(ctx context.Context, err error) {
+	changed := (err == nil) != (s.saveErr == nil)
+	s.saveErr, s.tried = err, time.Now()
+	if err != nil {
+		log.Print(oneLine(fmt.Sprintf("results not saved, trying again in %s: %v", s.retry, err)))
+	}
+	if changed {
+		s.setNotes()
+		s.widget(ctx)
+	}
+}
 
 // report writes the report file and publishes the results, last as an alert can take minutes.
-func (s *scanner) report(ctx context.Context) error {
-	err := s.writeReport()
+func (s *scanner) report(ctx context.Context) {
+	s.failed(ctx, s.writeReport())
 	s.publish(ctx)
-	return err
 }
 
 func (s *scanner) writeReport() error {
@@ -435,42 +457,27 @@ func runPlugin(ctx context.Context) error {
 		go s.servePages(ctx)
 	}
 	s.announce(ctx)
-	s.scan(ctx, passEvery, retryEvery)
+	s.scan(ctx, passEvery)
 	return nil
-}
-
-// setUnsaved shows the warning that results cannot be saved, or clears it. Every later widget
-// carries it too. The caller holds s.mu or is the only goroutine.
-func (s *scanner) setUnsaved(ctx context.Context, failed bool) {
-	if ctx.Err() != nil || failed == s.unsaved {
-		return
-	}
-	s.unsaved = failed
-	s.setNotes()
-	s.widget(ctx)
 }
 
 // scan runs passes until stopped. A failed write must not end the plugin: HolyArrs would
 // leave it off and import downloads unchecked.
-func (s *scanner) scan(ctx context.Context, every, retry time.Duration) {
+func (s *scanner) scan(ctx context.Context, every time.Duration) {
 	for s.waitForHours(ctx) {
 		s.checkSetup(ctx)
-		_, err := s.pass(ctx)
-		s.setUnsaved(ctx, err != nil)
+		s.pass(ctx)
 		for next := time.Now().Add(every); time.Now().Before(next); {
 			wait := time.Until(next)
-			if s.unsaved {
-				log.Print(oneLine(fmt.Sprintf("results not saved, trying again in %s: %v", retry, err)))
-				wait = min(wait, retry)
+			if s.saveErr != nil {
+				wait = min(wait, s.retry)
 			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(wait):
 			}
-			if s.unsaved {
-				err = s.saveAll()
-				s.setUnsaved(ctx, err != nil)
+			if s.saveAgain(ctx) {
 				s.publish(ctx) // a widget that was not taken goes again, and alerts that waited go out
 			}
 		}

@@ -125,7 +125,8 @@ func TestScanRecoversFromFailedWrites(t *testing.T) {
 			s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
 			ctx, cancel := context.WithCancel(context.Background())
 			stopped := make(chan error, 1)
-			go func() { s.scan(ctx, time.Hour, time.Millisecond); stopped <- nil }()
+			s.retry = time.Millisecond
+			go func() { s.scan(ctx, time.Hour); stopped <- nil }()
 			waitUntil(t, "the warning", stopped, func() bool { return strings.Contains(host.lastWidget(), unsavedNote) })
 			unblock()
 			waitUntil(t, "a clear widget and an alert", stopped, func() bool {
@@ -219,7 +220,8 @@ func TestWarningIsSentAgain(t *testing.T) {
 	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan error, 1)
-	go func() { s.scan(ctx, time.Hour, time.Millisecond); stopped <- nil }()
+	s.retry = time.Millisecond
+	go func() { s.scan(ctx, time.Hour); stopped <- nil }()
 	waitUntil(t, "the warning", stopped, func() bool { return strings.Contains(host.lastWidget(), unsavedNote) })
 	cancel()
 	<-stopped
@@ -248,34 +250,71 @@ func TestDiskFillingMidScanIsSaidAtOnce(t *testing.T) {
 
 // A write that fails once is made good within the scan: every result is saved, and the warning goes.
 func TestScanSavesWhatAFailedWriteMissed(t *testing.T) {
+	for retry, want := range map[time.Duration]string{ // which of the widgets carry the warning
+		time.Millisecond: "- w w - - -",
+		time.Hour:        "- w w w - -",
+	} {
+		media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+		for i := range 350 {
+			write(t, filepath.Join(media, fmt.Sprintf("%03d.mkv", i)), "not a video")
+		}
+		unblock, n := func() {}, 0
+		host.refuse = func(string) bool {
+			switch n++; n {
+			case 1: // a hundred files are done, and the report is written next
+				unblock = blockWrites(t, data, reportName)
+			case 3: // two hundred
+				unblock()
+			}
+			return false
+		}
+		s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+		s.retry = retry
+		if n, err := s.pass(context.Background()); n != 350 || err != nil {
+			t.Fatalf("pass: %d %v", n, err)
+		}
+		widgets, _ := host.sent()
+		var got []string
+		for _, w := range widgets {
+			if strings.Contains(w, unsavedNote) {
+				got = append(got, "w")
+			} else {
+				got = append(got, "-")
+			}
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("retry %s: warnings %q, want %q", retry, got, want)
+		}
+		b, err := os.ReadFile(filepath.Join(data, resultsName))
+		if lines := strings.Count(string(b), "\n"); lines != 350 || err != nil {
+			t.Errorf("%d results saved: %v", lines, err)
+		}
+	}
+}
+
+// Outside its hours the plugin checks nothing, but it still saves as soon as it can.
+func TestSavesWhileWaitingForItsHours(t *testing.T) {
 	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
-	for i := range 350 {
-		write(t, filepath.Join(media, fmt.Sprintf("%03d.mkv", i)), "not a video")
-	}
-	unblock, n := func() {}, 0
-	host.refuse = func(string) bool { // before the report is written at 100 files, and before all is saved again at 200
-		switch n++; n {
-		case 1:
-			unblock = blockWrites(t, data, reportName)
-		case 3:
-			unblock()
-		}
-		return false
-	}
+	write(t, filepath.Join(media, "a.mkv"), "not a video")
+	unblock := blockWrites(t, data, resultsName)
 	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
-	if n, err := s.pass(context.Background()); n != 350 || err != nil {
-		t.Fatalf("pass: %d %v", n, err)
-	}
-	widgets, _ := host.sent()
-	for i, warned := range []bool{false, true, true, false, false, false} {
-		if i >= len(widgets) || strings.Contains(widgets[i], unsavedNote) != warned {
-			t.Fatalf("widget %d of %d: %.300q", i, len(widgets), widgets)
+	s.retry = time.Millisecond
+	s.from = (time.Now().Hour() + 3) % 24
+	s.to = (s.from + 1) % 24
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan error, 1)
+	go func() {
+		n, _ := s.pass(ctx)
+		if n != 0 {
+			t.Errorf("%d files checked outside the hours", n)
 		}
-	}
-	b, err := os.ReadFile(filepath.Join(data, resultsName))
-	if lines := strings.Count(string(b), "\n"); lines != 350 || err != nil {
-		t.Errorf("%d results saved: %v", lines, err)
-	}
+		stopped <- nil
+	}()
+	waitUntil(t, "the warning", stopped, func() bool { return strings.Contains(host.lastWidget(), unsavedNote) })
+	unblock()
+	waitUntil(t, "a clear widget", stopped, func() bool { return !strings.Contains(host.lastWidget(), unsavedNote) })
+	cancel()
+	<-stopped
 }
 
 // Between scans only the saving is tried again: a file that cannot be judged is not read again each time.
@@ -285,7 +324,8 @@ func TestSavingIsTriedAgainWithoutAScan(t *testing.T) {
 	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan error, 1)
-	go func() { s.scan(ctx, time.Hour, time.Millisecond); stopped <- nil }()
+	s.retry = time.Millisecond
+	go func() { s.scan(ctx, time.Hour); stopped <- nil }()
 	waitUntil(t, "the warning", stopped, func() bool { widgets, _ := host.sent(); return len(widgets) > 5 })
 	write(t, filepath.Join(media, "late.mkv"), "not a video")
 	unblock()
@@ -302,7 +342,7 @@ func TestWarningClearsBeforeTheScan(t *testing.T) {
 	media, host := t.TempDir(), newRecorder(t)
 	write(t, filepath.Join(media, "a.mkv"), "not a video")
 	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
-	s.unsaved = true
+	s.saveErr = io.ErrShortWrite
 	s.setNotes()
 	if _, err := s.pass(context.Background()); err != nil {
 		t.Fatal(err)
