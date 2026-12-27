@@ -97,12 +97,17 @@
   // locate finds the title and slot that hold a damaged file.
   async function locate(file) {
     const titles = [];
+    let failed = null; // only matters when the other kind does not have the file
     for (const kind of ["movie", "show"]) { // apart, as a big library's list may not fit in one answer
-      titles.push(...((await api("GET", "/api/v1/titles?kind=" + kind)).titles || []).filter((t) => t.kind === kind));
+      try {
+        titles.push(...((await api("GET", "/api/v1/titles?kind=" + kind)).titles || []).filter((t) => t.kind === kind));
+      } catch (e) {
+        failed ||= e;
+      }
     }
     const found = titles
       .map((t) => ({ t, n: score(t, file) })).filter((c) => c.n).sort((a, b) => b.n - a.n).slice(0, 10);
-    if (!found.length) throw new Error("No title in HolyArrs has this file.");
+    if (!found.length) throw failed || new Error("No title in HolyArrs has this file.");
     let changed = false;
     const changedSince = "This file has changed since it was checked, so nothing is offered. A later scan checks it again.";
     const films = []; // a match in two titles cannot be told apart, so every candidate is asked
@@ -136,7 +141,7 @@
       if (slots.length) return { title: t.id, slot: slots.find(busy) || slots[0] };
     }
     if (changed) throw new Error(changedSince);
-    throw new Error("Found the title, but not which of its slots holds this file. Replace it from the title's page in HolyArrs.");
+    throw failed || new Error("Found the title, but not which of its slots holds this file. Replace it from the title's page in HolyArrs.");
   }
 
   const plain = (name) => (name || "").toLowerCase().replace(/\.(mkv|mp4|avi|m4v|mov|webm)$/, "").replace(/[^\p{L}\p{N}]/gu, "");
@@ -187,7 +192,7 @@
       try {
         const found = await find(file, old, say);
         say(found.offers.length ? "Pick a release:" : "Nothing suitable was found." +
-          (found.seen ? " HolyArrs lists " + found.seen + " that its rules refuse. See them on the title's page in HolyArrs." : ""));
+          (found.seen ? " HolyArrs lists " + found.seen + " that cannot be offered here. See them on the title's page in HolyArrs." : ""));
         for (const o of found.offers) offers.append(offer(o));
       } catch (e) {
         say(e.message);

@@ -3,8 +3,10 @@ package check
 import (
 	"bytes"
 	"context"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -68,12 +70,57 @@ func TestHugeMKVIndex(t *testing.T) {
 	tag := func(size int) []byte {
 		return el(0x1254C367, el(0x7373, el(0x63C0), el(0x67C8, el(0x45A3, []byte("X")), el(0x4487, bytes.Repeat([]byte("a"), size)))))
 	}
-	ordinary, one, many := tag(1<<20), tag(indexLimit+1), bytes.Repeat(tag(indexLimit/8), 9)
+	for name, tags := range map[string][]byte{"ordinary": tag(1 << 20), "one": tag(80 << 20), "many": bytes.Repeat(tag(1<<20), 80)} {
+		for _, c := range []struct {
+			data []byte
+			want Status
+		}{{testMKVWith(tags), OK}, {testMKVWith(tags)[:40_000], Bad}} {
+			p := filepath.Join(t.TempDir(), name+".mkv")
+			if err := os.WriteFile(p, c.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			r := File(context.Background(), p)
+			runtime.ReadMemStats(&after)
+			if r.Status != c.want {
+				t.Errorf("%s: %s %v %v", name, r.Status, r.Reasons, r.Notes)
+			}
+			if used := (after.TotalAlloc - before.TotalAlloc) >> 20; used > 40 {
+				t.Errorf("%s: used %d MB", name, used)
+			}
+		}
+	}
+	if r := quickly(t, "first.mkv", cat(el(0x1A45DFA3, el(0x4282, []byte("matroska"))), el(0x18538067, tag(80<<20), testMKV()))); r.Status != Unknown {
+		t.Errorf("tags before the tracks: %s %v %v", r.Status, r.Reasons, r.Notes)
+	}
+}
+
+// Live recordings name no cluster sizes and hold no index, so finding their tracks reads past the limit.
+func TestMKVWithoutIndex(t *testing.T) {
+	const n, size = 200, 60_000
+	open := func(id uint32, body ...[]byte) []byte { // an element of unknown size
+		return cat(el(id)[:4], []byte{1, 255, 255, 255, 255, 255, 255, 255}, cat(body...))
+	}
+	dur := be.AppendUint64(nil, math.Float64bits(n*1000))
+	body := cat(el(0x1549A966, u(0x2AD7B1, 1_000_000), el(0x4489, dur)),
+		el(0x1654AE6B, el(0xAE, u(0xD7, 1), u(0x73C5, 1), u(0x83, 1), el(0x86, []byte("V_TEST")))))
+	for i := range uint64(n) {
+		body = cat(body, open(0x1F43B675, u(0xE7, i*1000), el(0xA3, []byte{0x81, 0, 0, 0x80}, bytes.Repeat([]byte("x"), size))))
+	}
+	good := cat(el(0x1A45DFA3, el(0x4282, []byte("matroska"))), open(0x18538067, body))
+	if len(good) < 2*indexLimit {
+		t.Fatal("too small to reach the limit")
+	}
+	holed := bytes.Clone(good)
+	clear(holed[len(good)*3/4 : len(good)*4/5])
+	early := bytes.Clone(good)
+	clear(early[len(good)/20 : len(good)/10])
 	for name, c := range map[string]struct {
-		tags []byte
+		data []byte
 		want Status
-	}{"ordinary": {ordinary, OK}, "one": {one, Unknown}, "many": {many, Unknown}} {
-		if r := quickly(t, name+".mkv", testMKVWith(c.tags)); r.Status != c.want {
+	}{"good": {good, OK}, "cut": {good[:len(good)*3/4], Bad}, "holed": {holed, Bad}, "early": {early, Bad}} {
+		if r := quickly(t, name+".mkv", c.data); r.Status != c.want {
 			t.Errorf("%s: %s %v %v", name, r.Status, r.Reasons, r.Notes)
 		}
 	}

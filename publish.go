@@ -25,8 +25,9 @@ const (
 	alertedName = "alerted.json"
 	widgetRows  = 20 // the most rows a Home widget card takes
 
-	// alertWait outlasts the tries HolyArrs makes over about three minutes; hanging up sooner ends them.
-	alertWait = 4 * time.Minute
+	// alertWait outlasts HolyArrs' own tries: up to five minutes for each alert service that is down, one
+	// after another. Hanging up sooner also ends the message to the services after it.
+	alertWait = 15 * time.Minute
 )
 
 // errNotTaken marks a message HolyArrs did not take, so sending it again cannot repeat it.

@@ -50,7 +50,8 @@ type scanner struct {
 	checkDownloads bool
 	notes          []string // folder mistakes, guarded by recMu
 	filmsElsewhere bool     // the last folder check that worked found no film in place
-	unsaved        bool     // the last pass could not save its results
+	unsaved        bool     // the last try could not save the results
+	head           string   // the totals last written to the log
 	fullDetails    bool     // the widget shows every reason instead of a short phrase
 	data           string
 	folders        map[string]string
@@ -267,11 +268,18 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	})
 	s.recMu.Unlock()
 	// Without a place to save, files are still checked and kept in memory.
-	writeErr := s.save()
-	out, err := os.OpenFile(filepath.Join(s.data, resultsName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	writeErr = errors.Join(writeErr, err)
-	defer out.Close() // harmless when it did not open
-	s.setUnsaved(ctx, writeErr != nil)
+	var out *os.File
+	var writeErr error
+	start := func() { // the caller holds s.mu or is the only goroutine
+		out.Close() // harmless when none is open
+		writeErr = s.saveAll()
+		var err error
+		out, err = os.OpenFile(filepath.Join(s.data, resultsName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		writeErr = errors.Join(writeErr, err)
+		s.setUnsaved(ctx, writeErr != nil)
+	}
+	start()
+	defer func() { out.Close() }()
 
 	var todo []string
 	for _, p := range slices.Sorted(maps.Keys(files)) {
@@ -287,11 +295,9 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	var wg sync.WaitGroup
 	var checked int
 	failed := func(err error) { // the caller holds s.mu
-		if first := writeErr == nil; err != nil {
+		if err != nil {
 			writeErr = err
-			if first {
-				s.setUnsaved(ctx, true) // a scan can take hours, so it is said at once
-			}
+			s.setUnsaved(ctx, true) // a scan can take hours, so it is said at once
 		}
 	}
 	for range s.jobs {
@@ -320,7 +326,11 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 				if checked%100 == 0 {
 					log.Printf("checked %d of %d", checked, len(todo))
 					s.widget(ctx) // no alert yet: a first scan would send one for every hundred files
-					failed(s.writeReport())
+					if writeErr != nil {
+						start() // the disk may have room again
+					} else {
+						failed(s.writeReport())
+					}
 				}
 				s.mu.Unlock()
 			}
@@ -342,6 +352,9 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	}
 	close(paths)
 	wg.Wait()
+	if writeErr != nil {
+		start()
+	}
 	return checked, errors.Join(writeErr, s.report(ctx))
 }
 
@@ -359,10 +372,13 @@ func (s *scanner) save() error {
 	return replaceFile(filepath.Join(s.data, resultsName), b.String())
 }
 
-// report publishes the results and writes them to the report file.
+func (s *scanner) saveAll() error { return errors.Join(s.save(), s.writeReport()) }
+
+// report writes the report file and publishes the results, last as an alert can take minutes.
 func (s *scanner) report(ctx context.Context) error {
+	err := s.writeReport()
 	s.publish(ctx)
-	return s.writeReport()
+	return err
 }
 
 func (s *scanner) writeReport() error {
@@ -379,7 +395,10 @@ func (s *scanner) writeReport() error {
 		}
 	}
 	head := fmt.Sprintf("%d ok, %d bad, %d could not be judged", count[check.OK], count[check.Bad], count[check.Unknown])
-	log.Print(head)
+	if head != s.head {
+		s.head = head
+		log.Print(head)
+	}
 	return replaceFile(filepath.Join(s.data, reportName), head+"\n\nDamaged:\n"+bad.String()+"\nCould not be judged:\n"+unjudged.String())
 }
 
@@ -437,16 +456,23 @@ func (s *scanner) scan(ctx context.Context, every, retry time.Duration) {
 	for s.waitForHours(ctx) {
 		s.checkSetup(ctx)
 		_, err := s.pass(ctx)
-		wait := every
-		if err != nil && ctx.Err() == nil {
-			wait = retry
-			log.Print(oneLine(fmt.Sprintf("results not saved, trying again in %s: %v", retry, err)))
-		}
 		s.setUnsaved(ctx, err != nil)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
+		for next := time.Now().Add(every); time.Now().Before(next); {
+			wait := time.Until(next)
+			if s.unsaved {
+				log.Print(oneLine(fmt.Sprintf("results not saved, trying again in %s: %v", retry, err)))
+				wait = min(wait, retry)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			if s.unsaved {
+				err = s.saveAll()
+				s.setUnsaved(ctx, err != nil)
+				s.publish(ctx) // a widget that was not taken goes again, and alerts that waited go out
+			}
 		}
 	}
 }

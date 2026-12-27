@@ -59,7 +59,7 @@ A file in another format under a video name (for example a transport stream name
 
 Videos that are links (symlinks) are skipped, because a plugin can only read the folders you approve. The HolyArrs log names each one.
 
-If the plugin cannot save its results, for example on a full disk, it keeps checking, says so on the widget and tries again every 10 minutes. Alerts wait until it can save.
+If the plugin cannot save its results, for example on a full disk, it keeps checking, says so on the widget and tries to save again every 10 minutes. Alerts wait until it can.
 
 ## Checking downloads before import
 
@@ -69,7 +69,7 @@ Off until you turn on **Check downloads** and give the plugin your `downloads` f
 - A damaged video turns the download down and HolyArrs searches again. After 3 rejections (a setting) of the same title, the next damaged one waits in Review. A clean download of a movie starts its count again; for a show, a clean copy of an episode takes back that episode's rejections (named like `S01E02`).
 - A video that looks damaged but changed in the last 10 minutes may still be copying, so it is checked again before it is turned down.
 - A file that cannot be judged or read is never a reason to reject. Neither is a download with no video in an approved folder.
-- HolyArrs names at most 100 files of a download, subtitles included. For a bigger one, the other videos in the same folders are checked too, and a damaged one sends the download to Review. Videos in a folder where none was named are not checked.
+- HolyArrs names at most 100 files of a download, subtitles included. The rest of a bigger one is not checked before import, but the next scan of your library checks it.
 - After a restart, an unfinished check starts again when HolyArrs next asks.
 
 ## Damaged files page
@@ -77,7 +77,7 @@ Off until you turn on **Check downloads** and give the plugin your `downloads` f
 Lists the damaged files of the last scan, without any replaced since under the same name. Nothing happens until you press.
 
 1. **Find a new copy** finds the title and searches, without grabbing anything.
-2. It offers up to 3 releases that were refused for nothing but your copy already being good enough, most seeders first. Releases you turned down before, for any episode, are left out. One with the same name as the damaged copy comes last and is labelled. When there are none, it says how many releases HolyArrs lists that its rules refuse, such as ones of the same quality.
+2. It offers up to 3 releases that were refused for nothing but your copy already being good enough, most seeders first. Releases you turned down before, for any episode, are left out. One with the same name as the damaged copy comes last and is labelled. When there are none, it says how many others HolyArrs lists, such as ones of the same quality.
 3. **Use this one**, then **Replace the damaged file with this**, sends it to your downloader.
 
 It offers nothing for a file that matches no title, holds several episodes, or already has a download running. The person pressing needs the right to manage the Library.

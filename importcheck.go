@@ -20,7 +20,8 @@ import (
 
 const rejectsName = "rejects.json"
 
-// listMax is the most files HolyArrs names, side files included; a big pack has more.
+// listMax is the most files HolyArrs names, side files included. The rest of a bigger pack cannot be told
+// from its neighbours, so it is left to the library scan.
 const listMax = 100
 
 var episodeTag = regexp.MustCompile(`(?i)s\d{1,2}(?:[ ._-]?e\d{1,3})+`)
@@ -54,9 +55,8 @@ type verdict struct {
 }
 
 type target struct {
-	path     string
-	info     fs.FileInfo
-	unlisted bool // found beside the files HolyArrs named
+	path string
+	info fs.FileInfo
 }
 
 type importRun struct {
@@ -118,44 +118,7 @@ func (c *importChecker) resolve(f jobFile) (target, bool) {
 	if err != nil || !info.Mode().IsRegular() {
 		return target{}, false
 	}
-	return target{path: path, info: info}, true
-}
-
-// besides finds the other videos in the folders of a download whose list was cut short.
-func (c *importChecker) besides(files []target) (more []target) {
-	known := map[string]bool{}
-	for _, t := range files {
-		known[t.path] = true
-	}
-	for name, dir := range c.s.approved {
-		root, err := filepath.EvalSymlinks(dir)
-		if err != nil {
-			continue
-		}
-		done := map[string]bool{}
-		for _, t := range files {
-			in := filepath.Dir(t.path)
-			if done[in] || !under(in, []string{root}) { // not the top, where other downloads may lie
-				continue
-			}
-			done[in] = true
-			entries, err := os.ReadDir(in)
-			if err != nil {
-				log.Printf("import check: %v", err)
-			}
-			for _, e := range entries {
-				rel, err := filepath.Rel(root, filepath.Join(in, e.Name()))
-				if err != nil || sampleName.MatchString(e.Name()) {
-					continue
-				}
-				if t, ok := c.resolve(jobFile{name, filepath.ToSlash(rel)}); ok && !known[t.path] {
-					known[t.path], t.unlisted = true, true
-					more = append(more, t)
-				}
-			}
-		}
-	}
-	return more
+	return target{path, info}, true
 }
 
 // ask starts the check of a download, or says how far it has got.
@@ -174,9 +137,6 @@ func (c *importChecker) ask(ctx context.Context, p importPayload) verdict {
 		if t, ok := c.resolve(f); ok {
 			files = append(files, t)
 		}
-	}
-	if len(list) >= listMax {
-		files = append(files, c.besides(files)...)
 	}
 	slices.SortFunc(files, func(a, b target) int { return strings.Compare(a.path, b.path) }) // the order asked in may vary
 	var sig strings.Builder
@@ -224,6 +184,9 @@ func (c *importChecker) run(ctx context.Context, run *importRun, p importPayload
 	case <-ctx.Done():
 		return
 	}
+	if len(p.Files) >= listMax {
+		log.Printf("import check: download %d has more files than HolyArrs names, so some are not checked before import", p.DownloadID)
+	}
 	key := strings.ToLower(p.Kind + "|" + p.Title)
 	var sound []string // episode tags of the files found sound
 	allOK := true
@@ -246,10 +209,6 @@ func (c *importChecker) run(ctx context.Context, run *importRun, p importPayload
 				return
 			}
 			log.Print(oneLine("import check: BAD " + f.path + ": " + strings.Join(res.Reasons, "; ")))
-			if f.unlisted { // HolyArrs may not mean to import it, so a person decides
-				c.set(run, verdict{"review", clean("damaged video in this big download: "+filepath.Base(f.path)+": "+strings.Join(res.Reasons, "; "), 200)})
-				return
-			}
 			c.set(run, c.turnDown(key, rejection{p.DownloadID, episode}, filepath.Base(f.path)+": "+strings.Join(res.Reasons, "; ")))
 			return
 		}

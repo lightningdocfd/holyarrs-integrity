@@ -25,49 +25,34 @@ func readerLimit(err error, size int64) bool {
 	return bad == nil && n <= size
 }
 
-// indexLimit is the most index and tag data read from one MKV. Real files need well under 1 MB;
-// one that claims hundreds would use up the plugin's memory, and it takes ten times its size once read.
-const indexLimit = 16 << 20
-
-// resyncWindow is the size of the reads that look for the next cluster after damage, which keep nothing.
-const resyncWindow = 64 << 10
+// indexLimit is the most index and tag data read from one MKV. Real files need well under 1 MB; one
+// with hundreds would use up the plugin's memory, as it takes twenty times its size once read.
+const indexLimit = 4 << 20
 
 var errIndexTooLarge = errors.New("index is too large to load")
 
-// indexReader stops the MKV reader once it has loaded indexLimit bytes.
+// indexReader shows the MKV reader the end of the file once it has read indexLimit bytes. The reader
+// then returns what it has, and the walk over the blocks judges the rest.
 type indexReader struct {
 	f    *os.File // not embedded, as the reader goes around Read when it finds ReadAt
 	left int
 }
 
 func (i *indexReader) Read(p []byte) (int, error) {
-	if len(p) != resyncWindow {
-		if i.left <= 0 {
-			return 0, errIndexTooLarge
-		}
-		p = p[:min(len(p), i.left)]
+	if i.left <= 0 {
+		return 0, io.EOF
 	}
-	n, err := i.f.Read(p)
-	if len(p) != resyncWindow {
-		i.left -= n
-	}
+	n, err := i.f.Read(p[:min(len(p), i.left)])
+	i.left -= n
 	return n, err
 }
 
 func (i *indexReader) Seek(offset int64, whence int) (int64, error) { return i.f.Seek(offset, whence) }
-func (i *indexReader) Close() error                                 { return i.f.Close() }
-
-func openIndex(path string) (mkv.ReadSeekCloser, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	return &indexReader{f, indexLimit}, nil
-}
 
 func checkMKV(ctx context.Context, f *os.File, r *Result) {
-	c, err := reader.OpenWithFS(ctx, f.Name(), &mkv.FS{Open: openIndex}, reader.WithoutAttachmentData())
-	if errors.Is(err, errIndexTooLarge) {
+	in := &indexReader{f: f, left: indexLimit}
+	c, err := reader.Read(ctx, in, f.Name(), reader.WithoutAttachmentData())
+	if in.left <= 0 && err != nil {
 		r.unknown("%v", errIndexTooLarge)
 		return
 	}
@@ -82,6 +67,10 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 	c.Cues, c.Tags = nil, nil // not used, and large in some files
 	if c.ResyncedBytes > 0 {
 		r.bad("%d unreadable bytes between elements", c.ResyncedBytes)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		r.unknown("read: %v", err)
+		return
 	}
 	br, err := reader.NewBlockReader(f, c.Info.TimecodeScale)
 	if err != nil {
