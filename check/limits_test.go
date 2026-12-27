@@ -62,3 +62,33 @@ func TestLongCodecName(t *testing.T) {
 		}
 	}
 }
+
+// A tag or index of hundreds of MB would use up the plugin's memory, and HolyArrs does not restart it.
+func TestHugeMKVIndex(t *testing.T) {
+	tag := func(size int) []byte {
+		return el(0x1254C367, el(0x7373, el(0x63C0), el(0x67C8, el(0x45A3, []byte("X")), el(0x4487, bytes.Repeat([]byte("a"), size)))))
+	}
+	ordinary, one, many := tag(1<<20), tag(indexLimit+1), bytes.Repeat(tag(indexLimit/8), 9)
+	for name, c := range map[string]struct {
+		tags []byte
+		want Status
+	}{"ordinary": {ordinary, OK}, "one": {one, Unknown}, "many": {many, Unknown}} {
+		if r := quickly(t, name+".mkv", testMKVWith(c.tags)); r.Status != c.want {
+			t.Errorf("%s: %s %v %v", name, r.Status, r.Reasons, r.Notes)
+		}
+	}
+}
+
+// Each false fragment header costs a search of the rest of the file, and downloads are checked one at a time.
+func TestEndlessFalseFragments(t *testing.T) {
+	init, frags := fragMP4(0x20000, 0, nil)
+	junk := bytes.Repeat(cat(w(0x7fffffff), []byte("moof"), w(16), []byte("mfhd")), 100_000)
+	start := time.Now()
+	r := quickly(t, "loop.mp4", cat(init, frags[0], junk))
+	if r.Status != Bad {
+		t.Errorf("%s %v %v", r.Status, r.Reasons, r.Notes)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("took %s", took)
+	}
+}

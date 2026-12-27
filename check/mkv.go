@@ -25,8 +25,52 @@ func readerLimit(err error, size int64) bool {
 	return bad == nil && n <= size
 }
 
+// indexLimit is the most index and tag data read from one MKV. Real files need well under 1 MB;
+// one that claims hundreds would use up the plugin's memory, and it takes ten times its size once read.
+const indexLimit = 16 << 20
+
+// resyncWindow is the size of the reads that look for the next cluster after damage, which keep nothing.
+const resyncWindow = 64 << 10
+
+var errIndexTooLarge = errors.New("index is too large to load")
+
+// indexReader stops the MKV reader once it has loaded indexLimit bytes.
+type indexReader struct {
+	f    *os.File // not embedded, as the reader goes around Read when it finds ReadAt
+	left int
+}
+
+func (i *indexReader) Read(p []byte) (int, error) {
+	if len(p) != resyncWindow {
+		if i.left <= 0 {
+			return 0, errIndexTooLarge
+		}
+		p = p[:min(len(p), i.left)]
+	}
+	n, err := i.f.Read(p)
+	if len(p) != resyncWindow {
+		i.left -= n
+	}
+	return n, err
+}
+
+func (i *indexReader) Seek(offset int64, whence int) (int64, error) { return i.f.Seek(offset, whence) }
+func (i *indexReader) Close() error                                 { return i.f.Close() }
+
+func openIndex(path string) (mkv.ReadSeekCloser, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	return &indexReader{f, indexLimit}, nil
+}
+
 func checkMKV(ctx context.Context, f *os.File, r *Result) {
-	c, err := reader.OpenWithFS(ctx, f.Name(), mkv.FSFrom(nil), reader.WithoutAttachmentData())
+	c, err := reader.OpenWithFS(ctx, f.Name(), &mkv.FS{Open: openIndex}, reader.WithoutAttachmentData())
+	if errors.Is(err, errIndexTooLarge) {
+		r.unknown("%v", errIndexTooLarge)
+		return
+	}
 	if err != nil {
 		if ioFailure(err) || readerLimit(err, r.Size) {
 			r.unknown("read: %v", err)
@@ -35,6 +79,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		}
 		return
 	}
+	c.Cues, c.Tags = nil, nil // not used, and large in some files
 	if c.ResyncedBytes > 0 {
 		r.bad("%d unreadable bytes between elements", c.ResyncedBytes)
 	}

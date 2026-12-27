@@ -214,7 +214,9 @@ async function main() {
     assert.strictEqual(p.list.all("Find a new copy")[0].disabled, false);
     return p;
   };
-  await none(movie({}, [release(13, 1, { reasons: refused("better.lower_step") })]), "Nothing suitable");
+  await none(movie({}, [release(13, 1, { reasons: refused("better.lower_step") })]), "Nothing suitable was found. HolyArrs lists 1 that its rules refuse");
+  q = await none(movie({}, []), "Nothing suitable was found.");
+  assert.ok(!q.text().includes("HolyArrs lists"), q.text());
   q = await none(movie(), "No title in HolyArrs", { ...film, places: [{ folder: "movies", path: "Qqq (1950)/a.mkv" }] });
   assert.strictEqual(q.posts().length, 0);
   q = await none(movie(), "has changed since", { ...film, size: 1 }); // same path, another file
@@ -245,6 +247,20 @@ async function main() {
   await p.press("Replace the damaged file with this");
   assert.strictEqual(p.posts().length, before);
   assert.ok(p.text().includes("already running"), p.text());
+
+  // HolyArrs took the choice, but the downloader did not get it, or has not yet
+  for (const [answer, want, again] of [[{ warnings: [], not_sent: "the link leads nowhere" }, "did not get it: the link leads nowhere", true],
+    [{ warnings: [], sending: true }, "still sending", false]]) {
+    p = page([film], movie({}, [release(12, 2)], { "POST /api/v1/releases/12/choose": [200, answer] }));
+    await p.press("Find a new copy");
+    await p.press("Use this one");
+    await p.press("Replace the damaged file with this");
+    assert.ok(p.text().includes(want) && !p.text().includes("Sent to your downloader"), p.text());
+    assert.strictEqual(p.list.all("Find a new copy")[0].disabled, !again);
+  }
+
+  // a list too big for the page arrives as success with no body
+  await none({ ...movie(), "GET /api/v1/titles": [200, null] }, "too big for this page");
 
   // shows: found by name, confirmed by plugin_file; a file holding two episodes is left alone
   const ep = { name: "S01E01.mkv", paths: ["/media/tv/Show (US)/S01E01.mkv"], places: [{ folder: "tv", path: "Show (US)/S01E01.mkv" }], reasons: "holes", size: 5 };

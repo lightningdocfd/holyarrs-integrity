@@ -73,7 +73,6 @@ func (s *scanner) checkSetup(ctx context.Context) {
 	if s.host.target == "" || ctx.Err() != nil {
 		return
 	}
-	var notes []string
 	seen, found, err := s.filmsFound(ctx)
 	switch {
 	case err != nil: // what the last check found still stands
@@ -82,6 +81,12 @@ func (s *scanner) checkSetup(ctx context.Context) {
 		s.filmsElsewhere = seen >= 3 && found == 0
 		log.Printf("folder check: %d of %d films found in the movies folder", found, seen)
 	}
+	s.setNotes()
+}
+
+// setNotes rebuilds the notes from what is known.
+func (s *scanner) setNotes() {
+	var notes []string
 	if s.filmsElsewhere {
 		notes = append(notes, "Films cannot be replaced: for movies, approve the folder HolyArrs uses as its movie library.")
 	}

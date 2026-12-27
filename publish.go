@@ -24,6 +24,9 @@ import (
 const (
 	alertedName = "alerted.json"
 	widgetRows  = 20 // the most rows a Home widget card takes
+
+	// alertWait outlasts the tries HolyArrs makes over about three minutes; hanging up sooner ends them.
+	alertWait = 4 * time.Minute
 )
 
 // errNotTaken marks a message HolyArrs did not take, so sending it again cannot repeat it.
@@ -230,7 +233,7 @@ func (s *scanner) alert(ctx context.Context, bad []record) {
 		log.Printf("alert list: %v", err)
 		return
 	}
-	err := s.host.send(ctx, 30*time.Second, http.MethodPost, "/api/v1/plugin-hooks/notify", msg)
+	err := s.host.send(ctx, alertWait, http.MethodPost, "/api/v1/plugin-hooks/notify", msg)
 	if err == nil {
 		return
 	}

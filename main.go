@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"syscall"
+	_ "time/tzdata" // the sandbox hides the system's time zones, so TZ would be read as UTC
 
 	"github.com/lightningdocfd/holyarrs-integrity/check"
 )

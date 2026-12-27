@@ -30,7 +30,11 @@
         if (waiting.delete(id)) resolve({ status: 0 });
       }, NO_ANSWER);
     });
-    if (r.status >= 200 && r.status < 300) return r.body || {};
+    if (r.status >= 200 && r.status < 300) {
+      // an answer over HolyArrs' limit for pages arrives as success with nothing in it
+      if (method === "GET" && !r.body) throw new Error("HolyArrs' answer was too big for this page. Replace the file from the title's page in HolyArrs.");
+      return r.body || {};
+    }
     const why = r.body && typeof r.body.error === "string" ? r.body.error : "";
     if (r.status === 0) throw new Error("No answer from HolyArrs.");
     throw new Error("HolyArrs answered " + r.status + (why ? ": " + why : "") + ".");
@@ -92,8 +96,11 @@
 
   // locate finds the title and slot that hold a damaged file.
   async function locate(file) {
-    const titles = (await api("GET", "/api/v1/titles")).titles || [];
-    const found = titles.filter((t) => t.kind === "movie" || t.kind === "show")
+    const titles = [];
+    for (const kind of ["movie", "show"]) { // apart, as a big library's list may not fit in one answer
+      titles.push(...((await api("GET", "/api/v1/titles?kind=" + kind)).titles || []).filter((t) => t.kind === kind));
+    }
+    const found = titles
       .map((t) => ({ t, n: score(t, file) })).filter((c) => c.n).sort((a, b) => b.n - a.n).slice(0, 10);
     if (!found.length) throw new Error("No title in HolyArrs has this file.");
     let changed = false;
@@ -156,9 +163,10 @@
       await new Promise((resolve) => setTimeout(resolve, POLL));
       const got = await api("GET", list);
       if ((got.running_job_ids || []).length) continue;
-      const offers = (got.releases || []).filter((r) => suitable(r, at.slot.id)).map((r) => ({ r, at, same: old.has(plain(r.name)) }))
+      const all = got.releases || [];
+      const offers = all.filter((r) => suitable(r, at.slot.id)).map((r) => ({ r, at, same: old.has(plain(r.name)) }))
         .sort((a, b) => a.same - b.same || (b.r.seeders || 0) - (a.r.seeders || 0)).slice(0, OFFERS);
-      return offers;
+      return { offers, seen: all.length };
     }
     throw new Error("The search is still running. Try again in a few minutes.");
   }
@@ -178,8 +186,9 @@
       buttons.length = 0;
       try {
         const found = await find(file, old, say);
-        say(found.length ? "Pick a release:" : "Nothing suitable was found.");
-        for (const o of found) offers.append(offer(o));
+        say(found.offers.length ? "Pick a release:" : "Nothing suitable was found." +
+          (found.seen ? " HolyArrs lists " + found.seen + " that its rules refuse. See them on the title's page in HolyArrs." : ""));
+        for (const o of found.offers) offers.append(offer(o));
       } catch (e) {
         say(e.message);
       }
@@ -213,7 +222,8 @@
         if (busy(at.slot)) throw new Error("A download is already running for this file, so nothing was sent.");
         if (at.slot.id !== offered.slot.id || fileID(at.slot) !== fileID(offered.slot)) throw new Error("The file has changed since the search, so nothing was sent.");
         const got = await api("POST", "/api/v1/releases/" + r.id + "/choose", { slot_id: at.slot.id, force: true });
-        say(["Sent to your downloader. The file stays listed until a later scan.", ...(got.warnings || [])].join(" "));
+        if (got.not_sent) throw new Error("Your downloader did not get it: " + got.not_sent + ".");
+        say([got.sending ? "HolyArrs is still sending it to your downloader. Check Downloads in HolyArrs." : "Sent to your downloader. The file stays listed until a later scan.", ...(got.warnings || [])].join(" "));
       } catch (e) {
         sent = false;
         start.disabled = false;

@@ -19,6 +19,7 @@ const unsavedNote = "Results cannot be saved"
 
 // recorder is a HolyArrs that keeps the widgets and alerts it was sent.
 type recorder struct {
+	refuse  func(widget string) bool // turns a widget down
 	mu      sync.Mutex
 	widgets []string
 	alerts  []string
@@ -33,6 +34,10 @@ func newRecorder(t *testing.T) *recorder {
 		defer r.mu.Unlock()
 		switch req.URL.Path {
 		case hookBase + "home-widget":
+			if r.refuse != nil && r.refuse(string(body)) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			r.widgets = append(r.widgets, string(body))
 		case hookBase + "notify":
 			r.alerts = append(r.alerts, string(body))
@@ -191,5 +196,139 @@ func TestManifestNeedsAHolyArrsThatWaits(t *testing.T) {
 	}
 	if major*1_000_000+minor*1_000+patch < 1_004_002 {
 		t.Errorf("min_app_version %s is older than 1.4.2", m.Min)
+	}
+}
+
+// A widget HolyArrs did not take must not hide the warning for good.
+func TestWarningIsSentAgain(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	write(t, filepath.Join(media, "a.mkv"), "not a video")
+	blockWrites(t, data, resultsName)
+	missed := 0
+	host.refuse = func(widget string) bool {
+		if !strings.Contains(widget, unsavedNote) || missed == 5 {
+			return false
+		}
+		missed++
+		return true
+	}
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan error, 1)
+	go func() { s.scan(ctx, time.Hour, time.Millisecond); stopped <- nil }()
+	waitUntil(t, "the warning", stopped, func() bool { return strings.Contains(host.lastWidget(), unsavedNote) })
+	cancel()
+	<-stopped
+}
+
+// A scan can take hours, so a disk that fills during one is reported before it ends.
+func TestDiskFillingMidScanIsSaidAtOnce(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	for i := range 250 {
+		write(t, filepath.Join(media, fmt.Sprintf("%03d.mkv", i)), "not a video")
+	}
+	var once sync.Once
+	host.refuse = func(string) bool { // the first widget comes after a hundred files, just before the report is written
+		once.Do(func() { blockWrites(t, data, reportName) })
+		return false
+	}
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	if n, err := s.pass(context.Background()); n != 250 || err == nil {
+		t.Fatalf("pass: %d %v", n, err)
+	}
+	widgets, _ := host.sent()
+	if len(widgets) != 4 || strings.Contains(widgets[0], unsavedNote) || !strings.Contains(widgets[1], unsavedNote) || strings.Contains(widgets[1], "250 files") {
+		t.Errorf("%d widgets: %.300q", len(widgets), widgets)
+	}
+}
+
+// The warning goes as soon as saving works again, not when the scan ends.
+func TestWarningClearsBeforeTheScan(t *testing.T) {
+	media, host := t.TempDir(), newRecorder(t)
+	write(t, filepath.Join(media, "a.mkv"), "not a video")
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	s.unsaved = true
+	s.setNotes()
+	if _, err := s.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	widgets, _ := host.sent()
+	if len(widgets) != 2 || strings.Contains(widgets[0], unsavedNote) || !strings.Contains(widgets[0], "0 files checked") {
+		t.Errorf("widgets: %q", widgets)
+	}
+}
+
+// While nothing can be saved, files are still checked and shown.
+func TestScansWithoutAPlaceToSave(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	write(t, filepath.Join(media, "a.mkv"), "not a video")
+	blockWrites(t, data, resultsName)
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	if n, err := s.pass(context.Background()); n != 1 || err == nil {
+		t.Fatalf("pass: %d %v", n, err)
+	}
+	if !strings.Contains(host.lastWidget(), "a.mkv") {
+		t.Errorf("widget: %s", host.lastWidget())
+	}
+	if n, _ := s.pass(context.Background()); n != 0 {
+		t.Errorf("%d files checked again", n)
+	}
+}
+
+// Results that cannot be read are only a cache, and no reason to end.
+func TestUnreadableResultsDoNotEndThePlugin(t *testing.T) {
+	data := t.TempDir()
+	if err := os.Mkdir(filepath.Join(data, resultsName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data}, map[string]string{"movies": t.TempDir()}) // fails the test on an error
+}
+
+// HolyArrs names at most a hundred files, side files included, so the rest of a big pack is looked up.
+func TestBigPackIsCheckedWhole(t *testing.T) {
+	pack := func(videos, listed int, top bool, damaged string) (*importChecker, importPayload) {
+		c, dl := checker(t, map[string]string{})
+		sub := "Show.S01/"
+		if top {
+			sub = ""
+		} else if err := os.Mkdir(filepath.Join(dl, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := importPayload{DownloadID: 1, Kind: "show", Title: "Show"}
+		for e := range videos {
+			name := fmt.Sprintf("%sShow.S01E%03d.h264", sub, e)
+			write(t, filepath.Join(dl, name), goodStream)
+			p.Files = append(p.Files, jobFile{"downloads", name})
+		}
+		write(t, filepath.Join(dl, sub, damaged), "not a video")
+		p.ImportFiles, _ = json.Marshal(p.Files[:listed])
+		return c, p
+	}
+	for name, c := range map[string]struct {
+		videos, listed int
+		top            bool
+		damaged, want  string
+	}{
+		"cut short":           {120, listMax, false, "Show.S01E999.mkv", "review"},
+		"only its sample":     {120, listMax, false, "sample.mkv", "pass"},
+		"complete list":       {99, 99, false, "Show.S01E999.mkv", "pass"},
+		"other downloads too": {120, listMax, true, "Show.S01E999.mkv", "pass"},
+	} {
+		checker, p := pack(c.videos, c.listed, c.top, c.damaged)
+		v := final(t, checker, p)
+		if v.Answer != c.want {
+			t.Errorf("%s: %+v", name, v)
+		}
+		if n := len(checker.rejects()); n != 0 {
+			t.Errorf("%s: counted as a rejection", name)
+		}
+	}
+}
+
+// The sandbox hides the system's time zones; without its own copy the plugin would run its hours in UTC.
+func TestCarriesTimeZones(t *testing.T) {
+	b, err := os.ReadFile("main.go")
+	if err != nil || !strings.Contains(string(b), `_ "time/tzdata"`) {
+		t.Errorf("main.go does not import time/tzdata: %v", err)
 	}
 }

@@ -115,7 +115,10 @@ func newScanner(getenv func(string) string) (*scanner, error) {
 	if s.from, s.to, err = parseHours(getenv("HOLYARRS_PLUGIN_SETTING_HOURS")); err != nil {
 		log.Printf("%v; running at all hours", err)
 	}
-	return s, s.load()
+	if err := s.load(); err != nil { // only a cache, so the files are checked again
+		log.Printf("earlier results unreadable, starting again: %v", err)
+	}
+	return s, nil
 }
 
 func (s *scanner) load() error {
@@ -263,14 +266,12 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 		return !ok && !under(p, partial) && (located || under(p, complete))
 	})
 	s.recMu.Unlock()
-	if err := s.save(); err != nil {
-		return 0, err
-	}
+	// Without a place to save, files are still checked and kept in memory.
+	writeErr := s.save()
 	out, err := os.OpenFile(filepath.Join(s.data, resultsName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return 0, err
-	}
-	defer out.Close()
+	writeErr = errors.Join(writeErr, err)
+	defer out.Close() // harmless when it did not open
+	s.setUnsaved(ctx, writeErr != nil)
 
 	var todo []string
 	for _, p := range slices.Sorted(maps.Keys(files)) {
@@ -285,7 +286,14 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	paths := make(chan string)
 	var wg sync.WaitGroup
 	var checked int
-	var writeErr error
+	failed := func(err error) { // the caller holds s.mu
+		if first := writeErr == nil; err != nil {
+			writeErr = err
+			if first {
+				s.setUnsaved(ctx, true) // a scan can take hours, so it is said at once
+			}
+		}
+	}
 	for range s.jobs {
 		wg.Go(func() {
 			for p := range paths {
@@ -301,9 +309,7 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 				if err == nil {
 					_, err = out.Write(append(line, '\n'))
 				}
-				if err != nil {
-					writeErr = err
-				}
+				failed(err)
 				s.recMu.Lock()
 				s.records[p] = r
 				s.recMu.Unlock()
@@ -314,9 +320,7 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 				if checked%100 == 0 {
 					log.Printf("checked %d of %d", checked, len(todo))
 					s.widget(ctx) // no alert yet: a first scan would send one for every hundred files
-					if err := s.writeReport(); err != nil {
-						writeErr = err
-					}
+					failed(s.writeReport())
 				}
 				s.mu.Unlock()
 			}
@@ -416,6 +420,17 @@ func runPlugin(ctx context.Context) error {
 	return nil
 }
 
+// setUnsaved shows the warning that results cannot be saved, or clears it. Every later widget
+// carries it too. The caller holds s.mu or is the only goroutine.
+func (s *scanner) setUnsaved(ctx context.Context, failed bool) {
+	if ctx.Err() != nil || failed == s.unsaved {
+		return
+	}
+	s.unsaved = failed
+	s.setNotes()
+	s.widget(ctx)
+}
+
 // scan runs passes until stopped. A failed write must not end the plugin: HolyArrs would
 // leave it off and import downloads unchecked.
 func (s *scanner) scan(ctx context.Context, every, retry time.Duration) {
@@ -427,11 +442,7 @@ func (s *scanner) scan(ctx context.Context, every, retry time.Duration) {
 			wait = retry
 			log.Print(oneLine(fmt.Sprintf("results not saved, trying again in %s: %v", retry, err)))
 		}
-		if failed := err != nil; failed != s.unsaved && ctx.Err() == nil {
-			s.unsaved = failed
-			s.checkSetup(ctx) // shows or clears the warning
-			s.widget(ctx)
-		}
+		s.setUnsaved(ctx, err != nil)
 		select {
 		case <-ctx.Done():
 			return
