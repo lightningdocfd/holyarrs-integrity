@@ -9,8 +9,8 @@ A download or copy can end early or lose part of a file, and the library still l
 ## How it fits your workflow
 
 1. **It checks.** On first start it reads your whole library, then new and changed files every 6 hours. The first pass can take hours.
-2. **It tells you.** Damaged files appear on a Home widget, on the **Damaged files** page and in `report.txt`. An alert lists newly found ones. To get alerts, turn on a HolyArrs alert that takes plugin messages.
-3. **You replace the file.** On the Damaged files page, press **Find a new copy**, pick a release and confirm. HolyArrs downloads it and keeps the old file aside. You can also replace it yourself in HolyArrs, Sonarr or Radarr.
+2. **It tells you.** Damaged files appear on a Home widget, on the **Damaged files** page and in `report.txt`. One alert at the end of each scan, or when the allowed hours end, lists newly found ones. To get alerts, turn on a HolyArrs alert that takes plugin messages.
+3. **You replace the file.** On the Damaged files page, press **Find a new copy**, pick a release and confirm. HolyArrs downloads it and moves the old file to its holding folder, unless you set HolyArrs to delete replaced files at once. You can also replace it yourself in HolyArrs, Sonarr or Radarr.
 4. **It confirms.** The next pass checks the new file. Once the damaged one is gone, it leaves the widget and report.
 
 ![The Home widget and an alert](docs/widget-and-alert.svg)
@@ -23,7 +23,7 @@ Turn on **Check downloads** to stop damaged downloads before they reach your lib
 
 ## Install
 
-Needs HolyArrs 1.4.0 or newer on Linux (the Docker image counts).
+Needs HolyArrs 1.4.16 or newer on Linux (the Docker image counts).
 
 1. From [Releases](https://github.com/lightningdocfd/holyarrs-integrity/releases), download the zip for your CPU: `amd64`, `arm64` or `armv7`.
 2. Unzip it into `<config>/plugins/_dev/integrity/`.
@@ -56,6 +56,10 @@ One or two frames that merely look odd are noted, not called damaged.
 - A fragmented MP4 cut exactly between two fragments, unless it declares its length. A blank tail starting there is only noted.
 
 A file in another format under a video name (for example a transport stream named `.mp4`) is listed as not judged. A file that cannot be read, for example on a dropped network share, is not called damaged.
+
+Videos that are links (symlinks) are skipped, because a plugin can only read the folders you approve. The HolyArrs log names each one.
+
+If the plugin cannot save its results, for example on a full disk, it keeps running, says so on the widget and tries again every 10 minutes.
 
 ## Checking downloads before import
 
@@ -114,4 +118,4 @@ Copy `plugin` and `holyarrs-plugin.json` into `<config>/plugins/_dev/integrity/`
 
 `./plugin file...` checks files from the command line and prints one JSON result per line.
 
-MKV parsing uses [mkvgo](https://github.com/gravity-zero/mkvgo) (MIT).
+MKV parsing uses [mkvgo](https://github.com/gravity-zero/mkvgo). The import check and the Damaged files page adapt code from [holyarrs-music-checks](https://github.com/futureaeons/holyarrs-music-checks). Both are MIT; their notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), which any copy of the built plugin should carry.

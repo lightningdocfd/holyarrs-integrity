@@ -139,7 +139,16 @@ func (s *scanner) publish(ctx context.Context) (retry bool) {
 	if s.host.target == "" || ctx.Err() != nil {
 		return false
 	}
-	var bad []record
+	bad, retry := s.widget(ctx)
+	s.alert(ctx, bad)
+	return retry
+}
+
+// widget shows the results on the Home widget and returns the damaged files, newest findings first.
+func (s *scanner) widget(ctx context.Context) (bad []record, retry bool) {
+	if s.host.target == "" || ctx.Err() != nil {
+		return nil, false
+	}
 	judged := 0
 	for _, p := range slices.Sorted(maps.Keys(s.records)) {
 		r := s.records[p]
@@ -180,8 +189,7 @@ func (s *scanner) publish(ctx context.Context) (retry bool) {
 	if err != nil {
 		log.Printf("home widget: %v", err)
 	}
-	s.alert(ctx, bad)
-	return err != nil && (status == 0 || status == http.StatusServiceUnavailable)
+	return bad, err != nil && (status == 0 || status == http.StatusServiceUnavailable)
 }
 
 // alertKey is a path as JSON keeps it, which replaces bytes that are not UTF-8.

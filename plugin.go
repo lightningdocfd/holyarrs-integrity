@@ -27,6 +27,7 @@ const rulesVersion = 3
 const (
 	settle      = 10 * time.Minute // files newer than this may still be copying
 	passEvery   = 6 * time.Hour
+	retryEvery  = 10 * time.Minute // after a pass that could not save its results
 	resultsName = "results.jsonl"
 	reportName  = "report.txt"
 
@@ -49,6 +50,7 @@ type scanner struct {
 	checkDownloads bool
 	notes          []string // folder mistakes, guarded by recMu
 	filmsElsewhere bool     // the last folder check that worked found no film in place
+	unsaved        bool     // the last pass could not save its results
 	fullDetails    bool     // the widget shows every reason instead of a short phrase
 	data           string
 	folders        map[string]string
@@ -311,7 +313,8 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 				}
 				if checked%100 == 0 {
 					log.Printf("checked %d of %d", checked, len(todo))
-					if err := s.report(ctx); err != nil {
+					s.widget(ctx) // no alert yet: a first scan would send one for every hundred files
+					if err := s.writeReport(); err != nil {
 						writeErr = err
 					}
 				}
@@ -352,7 +355,13 @@ func (s *scanner) save() error {
 	return replaceFile(filepath.Join(s.data, resultsName), b.String())
 }
 
+// report publishes the results and writes them to the report file.
 func (s *scanner) report(ctx context.Context) error {
+	s.publish(ctx)
+	return s.writeReport()
+}
+
+func (s *scanner) writeReport() error {
 	count := map[check.Status]int{}
 	var bad, unjudged strings.Builder
 	for _, p := range slices.Sorted(maps.Keys(s.records)) {
@@ -367,7 +376,6 @@ func (s *scanner) report(ctx context.Context) error {
 	}
 	head := fmt.Sprintf("%d ok, %d bad, %d could not be judged", count[check.OK], count[check.Bad], count[check.Unknown])
 	log.Print(head)
-	s.publish(ctx)
 	return replaceFile(filepath.Join(s.data, reportName), head+"\n\nDamaged:\n"+bad.String()+"\nCould not be judged:\n"+unjudged.String())
 }
 
@@ -404,18 +412,30 @@ func runPlugin(ctx context.Context) error {
 		go s.servePages(ctx)
 	}
 	s.announce(ctx)
-	for {
-		if !s.waitForHours(ctx) {
-			return nil
-		}
+	s.scan(ctx, passEvery, retryEvery)
+	return nil
+}
+
+// scan runs passes until stopped. A failed write must not end the plugin: HolyArrs would
+// leave it off and import downloads unchecked.
+func (s *scanner) scan(ctx context.Context, every, retry time.Duration) {
+	for s.waitForHours(ctx) {
 		s.checkSetup(ctx)
-		if _, err := s.pass(ctx); err != nil {
-			return err
+		_, err := s.pass(ctx)
+		wait := every
+		if err != nil && ctx.Err() == nil {
+			wait = retry
+			log.Print(oneLine(fmt.Sprintf("results not saved, trying again in %s: %v", retry, err)))
+		}
+		if failed := err != nil; failed != s.unsaved && ctx.Err() == nil {
+			s.unsaved = failed
+			s.checkSetup(ctx) // shows or clears the warning
+			s.widget(ctx)
 		}
 		select {
 		case <-ctx.Done():
-			return nil
-		case <-time.After(passEvery):
+			return
+		case <-time.After(wait):
 		}
 	}
 }
