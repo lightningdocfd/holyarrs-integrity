@@ -1,0 +1,11 @@
+name: PR checklist
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+permissions: {}
+jobs:
+  pr:
+    name: PR
+    permissions:
+      contents: read
+    uses: lightningdocfd/.github/.github/workflows/pr-checklist.yml@6a8b1d85c964fc25ffe2ac9b266c4e48b615eba4
