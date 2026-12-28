@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
@@ -138,18 +139,58 @@ func short(reasons []string) string {
 }
 
 // publish shows the results on the Home widget and alerts once about each newly damaged file.
-// While results cannot be saved the alert is held back.
+// While the results file cannot be saved the alert is held back.
 // The caller holds s.mu or is the only goroutine. It returns true when HolyArrs was not ready for the widget.
 func (s *scanner) publish(ctx context.Context) (retry bool) {
 	if s.host.target == "" || ctx.Err() != nil {
 		return false
 	}
 	bad, retry := s.widget(ctx)
-	s.held = s.saveErr != nil
-	if !s.held {
-		s.alert(ctx, bad)
+	if s.resultsErr != nil {
+		s.held = map[string]int64{}
+		for _, r := range bad {
+			s.held[alertKey(r.Path)] = r.ModTime
+		}
+		return retry
 	}
+	s.held = nil
+	s.alert(ctx, bad)
 	return retry
+}
+
+// sendHeld sends a held alert during a scan, once results save again, without making the checks wait for
+// it. It names only the files that were held: the rest go in one alert when the scan ends or pauses.
+// The caller holds s.mu or is the only goroutine.
+func (s *scanner) sendHeld(ctx context.Context) {
+	if s.host.target == "" || ctx.Err() != nil || s.resultsErr != nil || len(s.held) == 0 ||
+		!inWindow(time.Now().Hour(), s.from, s.to) { // the pause sends everything
+		return
+	}
+	bad := s.damaged()
+	only := map[string]int64{}
+	for _, r := range bad {
+		// A file replaced or gone since it was judged waits to be checked again.
+		if at, ok := s.held[alertKey(r.Path)]; ok && at == r.ModTime {
+			if info, err := os.Stat(r.Path); err == nil && info.ModTime().UnixNano() == at {
+				only[alertKey(r.Path)] = at
+			}
+		}
+	}
+	s.held = nil
+	if send := s.prepareAlert(ctx, bad, only); send != nil {
+		s.sending.Go(send)
+	}
+}
+
+// damaged lists the damaged files, newest findings first.
+func (s *scanner) damaged() (bad []record) {
+	for _, p := range slices.Sorted(maps.Keys(s.records)) {
+		if r := s.records[p]; r.Status == check.Bad {
+			bad = append(bad, r)
+		}
+	}
+	slices.SortStableFunc(bad, func(a, b record) int { return b.Checked.Compare(a.Checked) })
+	return bad
 }
 
 // widget shows the results on the Home widget and returns the damaged files, newest findings first.
@@ -158,16 +199,12 @@ func (s *scanner) widget(ctx context.Context) (bad []record, retry bool) {
 		return nil, false
 	}
 	judged := 0
-	for _, p := range slices.Sorted(maps.Keys(s.records)) {
-		r := s.records[p]
+	for _, r := range s.records {
 		if r.Status != check.Unknown {
 			judged++
 		}
-		if r.Status == check.Bad {
-			bad = append(bad, r)
-		}
 	}
-	slices.SortStableFunc(bad, func(a, b record) int { return b.Checked.Compare(a.Checked) })
+	bad = s.damaged()
 
 	c := card{Title: "Integrity Check", Rows: []row{{
 		Value: clean(fmt.Sprint(len(bad)), 12),
@@ -203,7 +240,17 @@ func (s *scanner) widget(ctx context.Context) (bad []record, retry bool) {
 // alertKey is a path as JSON keeps it, which replaces bytes that are not UTF-8.
 func alertKey(path string) string { return string([]rune(path)) }
 
+// alert sends one message about the newly damaged files.
 func (s *scanner) alert(ctx context.Context, bad []record) {
+	if send := s.prepareAlert(ctx, bad, nil); send != nil {
+		send()
+	}
+}
+
+// prepareAlert notes the newly damaged files and returns what sends the message about them, or nil when there
+// is none to send. A non-nil only limits the new files to those in it.
+func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[string]int64) (send func()) {
+	s.sending.Wait() // one at a time, as each rewrites the alert list
 	path := filepath.Join(s.data, alertedName)
 	before := map[string]int64{} // path to the modification time already reported
 	if b, err := os.ReadFile(path); err == nil {
@@ -217,16 +264,30 @@ func (s *scanner) alert(ctx context.Context, bad []record) {
 			now[alertKey(p)] = at
 		}
 	}
+	// And those not checked since the stored results were set aside. A file in a folder that is away stays,
+	// as does a name that is not UTF-8, which cannot be looked for as it is kept here.
+	for p, at := range before {
+		if _, known := s.records[p]; !known && (s.gone == nil || strings.ContainsRune(p, utf8.RuneError) || !s.gone(p)) {
+			now[p] = at
+		}
+	}
 	var fresh []string
 	for _, r := range bad {
 		key := alertKey(r.Path)
+		at, ok := before[key]
+		if held, wanted := only[key]; only != nil && (!wanted || held != r.ModTime) {
+			if ok {
+				now[key] = at
+			}
+			continue
+		}
 		now[key] = r.ModTime
-		if at, ok := before[key]; !ok || at != r.ModTime {
+		if !ok || at != r.ModTime {
 			fresh = append(fresh, clean(filepath.Base(r.Path), 255))
 		}
 	}
 	if len(fresh) == 0 {
-		return
+		return nil
 	}
 	text := strings.Join(fresh[:min(len(fresh), 10)], "\n")
 	if n := len(fresh) - 10; n > 0 {
@@ -236,16 +297,18 @@ func (s *scanner) alert(ctx context.Context, bad []record) {
 	// Saved before sending: a slow or half-delivered message must not repeat.
 	if err := saveAlerted(path, now); err != nil {
 		log.Printf("alert list: %v", err)
-		return
+		return nil
 	}
-	err := s.host.send(ctx, alertWait, http.MethodPost, "/api/v1/plugin-hooks/notify", msg)
-	if err == nil {
-		return
-	}
-	log.Printf("alert: %v", err)
-	if errors.Is(err, errNotTaken) {
-		if err := saveAlerted(path, before); err != nil { // not delivered: try again later
-			log.Printf("alert list: %v", err)
+	return func() {
+		err := s.host.send(ctx, alertWait, http.MethodPost, "/api/v1/plugin-hooks/notify", msg)
+		if err == nil {
+			return
+		}
+		log.Printf("alert: %v", err)
+		if errors.Is(err, errNotTaken) {
+			if err := saveAlerted(path, before); err != nil { // not delivered: try again later
+				log.Printf("alert list: %v", err)
+			}
 		}
 	}
 }
