@@ -114,7 +114,11 @@ func TestCountlessMKVParts(t *testing.T) {
 		"laced":  cat(info, el(0x1654AE6B, track), block, el(0x1F43B675, bytes.Repeat(el(0xA3, []byte{0x81, 0, 0, 0x84, 0xff}), 1<<20))),
 	} {
 		start := time.Now()
-		if r := quickly(t, name+".mkv", cat(head, el(0x18538067, body))); r.Status != Unknown {
+		want := Unknown
+		if name == "laced" {
+			want = Bad // or damage behind the empty frames would pass
+		}
+		if r := quickly(t, name+".mkv", cat(head, el(0x18538067, body))); r.Status != want {
 			t.Errorf("%s: %s %v %v", name, r.Status, r.Reasons, r.Notes)
 		}
 		if took := time.Since(start); took > 5*time.Second {
@@ -204,11 +208,11 @@ func TestSeekOutsideTheFileIsDamage(t *testing.T) {
 func TestMKVEmptyBlocksKeepDamage(t *testing.T) {
 	track := el(0xAE, u(0xD7, 1), u(0x73C5, 1), u(0x83, 1), el(0x86, []byte("V_VP8")))
 	broken := el(0xA3, cat([]byte{0x81, 0, 0, 0x80}, make([]byte, 128)))
-	empties := el(0xA3, []byte{0x81, 0, 0, 0x84, 0xff}) // 256 empty frames in one fixed-size lace
+	lowerMaxEmpty(t, 256)
 	got := mkvReasons(t, cat(el(0x1A45DFA3, el(0x4282, []byte("matroska"))), el(0x18538067,
 		el(0x1549A966, u(0x2AD7B1, 1_000_000)),
 		el(0x1654AE6B, track),
-		el(0x1F43B675, u(0xE7, 0), broken, bytes.Repeat(empties, maxEmpty/256+1)),
+		el(0x1F43B675, u(0xE7, 0), broken, bytes.Repeat(empties, 2)),
 	)))
 	if !strings.HasPrefix(got, string(Bad)) || !strings.Contains(got, "video frames are broken") {
 		t.Errorf("broken frame before the empty blocks: %s", got)
