@@ -67,6 +67,7 @@ type mp4File struct {
 	buf    []byte
 	frames int // video samples seen
 	bulk   bool
+	halted bool  // a fragment sample could not be taken, so stop
 	steps  int64 // samples visited one by one
 	read   int64 // bytes of samples read
 }

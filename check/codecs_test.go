@@ -409,3 +409,48 @@ func openClosed(t *testing.T) *os.File {
 	f.Close()
 	return f
 }
+
+// An index the checker cannot fully read must not stop it reading the fragments.
+func TestFragmentsAreReadWhenAlreadyUnknown(t *testing.T) {
+	good := cat([]byte{0, 0, 1, 0xb6}, fill(100))
+	for name, last := range map[string][]byte{"good": good, "broken": make([]byte, 104)} {
+		want := Unknown
+		if name == "broken" {
+			want = Bad
+		}
+		init, f := fragMP4(0x20000, 0, last)
+		// The video track has no chunk offset table, which makes the result unknown before any fragment.
+		i := bytes.Index(init, []byte("stco"))
+		copy(init[i:], "free")
+		verdict(t, name+".mp4", cat(init, cat(f...)), want)
+	}
+}
+
+// stopAfter is a context that is cancelled once it has been asked a number of times.
+type stopAfter struct {
+	context.Context
+	left int
+}
+
+func (c *stopAfter) Err() error {
+	if c.left--; c.left < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A check stopped part way through the fragments has not seen the whole file, so must not call it short.
+func TestStoppedFragmentCheckIsNotDamage(t *testing.T) {
+	// One fragment of five 20 s samples, so stopping in it leaves far more unread than the duration check forgives.
+	init, f := fragMP4(0x20000, 100, nil)
+	binary.BigEndian.PutUint32(init[bytes.Index(init, []byte("trex"))+16:], 100) // sample duration, at 5 units a second
+	p := filepath.Join(t.TempDir(), "a.mp4")
+	if err := os.WriteFile(p, cat(init, f[0]), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for n := range 100 {
+		if r := File(&stopAfter{context.Background(), n}, p); r.Status == Bad {
+			t.Fatalf("stopped after %d: %v", n, r.Reasons)
+		}
+	}
+}

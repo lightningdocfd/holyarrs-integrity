@@ -130,7 +130,7 @@ func (m *mp4File) fragments(top map[string][][]byte, moofs []moof, tracks map[ui
 			if next, good = m.traf(traf, mf.off, next, info); !good {
 				ok = false
 			}
-			if m.r.Status == Unknown {
+			if m.halted {
 				return
 			}
 		}
@@ -265,6 +265,7 @@ func (m *mp4File) traf(b []byte, moofOff, next int64, info map[uint32]*fragTrack
 			}
 			rest = rest[width:]
 			if !m.sample(t.mp4Track, int(desc)-1, off, int64(s)) {
+				m.halted = true
 				return next, true
 			}
 			off += int64(s)
