@@ -197,12 +197,13 @@ func TestAlertListForgetsDeletedNonUTF8Names(t *testing.T) {
 	if err := os.Symlink(media, link); err != nil {
 		t.Fatal(err)
 	}
-	data, host := t.TempDir(), newRecorder(t)
-	film := filepath.Join(media, "am\xe9lie.mkv")
+	data, host, shows := t.TempDir(), newRecorder(t), t.TempDir()
+	film := filepath.Join(media, "am\xe9lie.h264")
 	// Each pass starts afresh, reading the alert list and the stored results as a restart does.
 	pass := func(alerts int, when string) {
 		t.Helper()
-		s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": link})
+		s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url},
+			map[string]string{"movies": link, "tv": shows})
 		if _, err := s.pass(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -210,33 +211,46 @@ func TestAlertListForgetsDeletedNonUTF8Names(t *testing.T) {
 			t.Fatalf("%s: %d alerts, want %d: %q", when, len(got), alerts, got)
 		}
 	}
-	write(t, film, "not a video")
-	info, err := os.Stat(film)
-	if err != nil {
-		t.Fatal(err)
+	// The list is only written for a new alert, so most steps bring one along in the other folder.
+	another := func(name string) { write(t, filepath.Join(shows, name), "not a video") }
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	put := func(content string, at time.Time) {
+		t.Helper()
+		write(t, film, content)
+		if err := os.Chtimes(film, at, at); err != nil {
+			t.Fatal(err)
+		}
 	}
+	put("not a video", stamp)
 	pass(1, "found")
-	pass(1, "unchanged")
-	away := filepath.Join(base, "away.mkv")
+	away := filepath.Join(base, "away")
 	if err := os.Rename(film, away); err != nil { // as an unmounted drive leaves it: there, and empty
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(base, "other.mkv"), "not a video")
-	pass(1, "folder away")
+	another("a.mkv")
+	pass(2, "folder away")
 	if err := os.Rename(away, film); err != nil {
 		t.Fatal(err)
 	}
-	pass(1, "folder back")
+	pass(2, "folder back")
+	put("not a video", time.Now()) // too new to check
+	another("b.mkv")
+	pass(3, "being written")
+	put("not a video", stamp)
+	pass(3, "as before")
 	if err := os.Remove(film); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(media, "other.mkv"), "not a video") // a new alert writes the list again
-	pass(2, "deleted")
-	write(t, film, "not a video")
-	if err := os.Chtimes(film, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-	pass(3, "the same copy is back")
+	write(t, filepath.Join(media, "stays.h264"), goodStream) // so the folder is not taken to be away
+	another("c.mkv")
+	pass(4, "deleted")
+	put("not a video", stamp)
+	pass(5, "the same copy is back")
+	put(goodStream, stamp.Add(time.Minute))
+	another("d.mkv")
+	pass(6, "replaced by a good copy")
+	put("not a video", stamp)
+	pass(7, "the damaged copy is back over the good one")
 }
 
 // Lines read before a failure may be older than the stored ones, so they must not replace them.
