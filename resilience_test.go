@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,8 +13,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
 
 const unsavedNote = "Results cannot be saved"
@@ -21,6 +25,7 @@ const unsavedNote = "Results cannot be saved"
 // recorder is a HolyArrs that keeps the widgets and alerts it was sent.
 type recorder struct {
 	refuse  func(widget string) bool // turns a widget down
+	hold    func(path, body string)  // keeps a call waiting, outside the lock
 	mu      sync.Mutex
 	widgets []string
 	alerts  []string
@@ -31,6 +36,9 @@ func newRecorder(t *testing.T) *recorder {
 	r := &recorder{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		body, _ := io.ReadAll(req.Body)
+		if r.hold != nil {
+			r.hold(req.URL.Path, string(body))
+		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		switch req.URL.Path {
@@ -471,6 +479,21 @@ func TestAlertDoesNotWaitForTheReport(t *testing.T) {
 	}
 }
 
+// hideResults makes the stored results unreadable, even for root, until the returned call. A link to
+// itself cannot be opened, yet a save would replace it.
+func hideResults(t *testing.T, data string) (restore func()) {
+	t.Helper()
+	results, keep := filepath.Join(data, resultsName), filepath.Join(data, "keep")
+	if err := errors.Join(os.Rename(results, keep), os.Symlink(resultsName, results)); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Rename(keep, results); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Stored results that cannot be read for a while are neither overwritten nor alerted past.
 func TestUnreadableResultsAreNotOverwritten(t *testing.T) {
 	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
@@ -482,40 +505,44 @@ func TestUnreadableResultsAreNotOverwritten(t *testing.T) {
 	if _, err := env().pass(ctx); err != nil {
 		t.Fatal(err)
 	}
-	results, keep := filepath.Join(data, resultsName), filepath.Join(data, "keep")
-	report, err := os.ReadFile(filepath.Join(data, reportName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A link to itself cannot be opened, even by root, yet a save would replace it.
-	if err := os.Rename(results, keep); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(resultsName, results); err != nil {
-		t.Fatal(err)
-	}
+	results := filepath.Join(data, resultsName)
+	restore := hideResults(t, data)
 	if err := os.Remove(filepath.Join(data, alertedName)); err != nil { // an alert is due
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(data, reportName), []byte("from before"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s := env()
 	s.announce(ctx)
-	s.report(ctx)
+	// Checked again while the stored results are unreadable, so this is the newer verdict.
+	movie, newer := filepath.Join(media, "a.mkv"), time.Now().Add(-time.Hour)
+	if err := os.Chtimes(movie, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.pass(ctx); n != 1 || err == nil {
+		t.Fatalf("pass while unreadable: %d %v", n, err)
+	}
 	if info, err := os.Lstat(results); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("the stored results were overwritten: %v", err)
 	}
-	if got, _ := os.ReadFile(filepath.Join(data, reportName)); string(got) != string(report) {
+	if got, _ := os.ReadFile(filepath.Join(data, reportName)); string(got) != "from before" {
 		t.Errorf("report: %q", got)
 	}
 	if _, alerts := host.sent(); len(alerts) != 1 { // the first scan's only
 		t.Fatalf("alerted before saving is known to work: %q", alerts)
 	}
-	if err := os.Rename(keep, results); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	s.retry = 0
 	s.saveAgain(ctx)
 	if len(s.records) != 1 || s.saveErr != nil {
 		t.Fatalf("%d records after reading again: %v", len(s.records), s.saveErr)
+	}
+	if at := s.records[movie].ModTime; at != newer.UnixNano() {
+		t.Error("the stored verdict replaced the newer one")
+	}
+	if got, _ := os.ReadFile(filepath.Join(data, reportName)); !strings.Contains(string(got), "a.mkv") {
+		t.Errorf("report after reading again: %q", got)
 	}
 	s.publish(ctx)
 	if _, alerts := host.sent(); len(alerts) != 2 {
@@ -523,7 +550,8 @@ func TestUnreadableResultsAreNotOverwritten(t *testing.T) {
 	}
 }
 
-// A held alert goes out as soon as a check saves again, not when the scan ends, and no file is named twice.
+// A held alert goes out as soon as a check saves again, neither it nor the checks waiting for the other,
+// and no file is named twice.
 func TestHeldAlertGoesOutDuringAScan(t *testing.T) {
 	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
 	write(t, filepath.Join(media, "a.mkv"), "not a video")
@@ -533,24 +561,175 @@ func TestHeldAlertGoesOutDuringAScan(t *testing.T) {
 	if _, err := s.pass(ctx); err == nil {
 		t.Fatal("the results were saved")
 	}
-	for i := range 150 {
+	for i := range 250 {
 		write(t, filepath.Join(media, fmt.Sprintf("b%03d.mkv", i)), "not a video")
 	}
 	s.jobs, s.retry = 1, time.Hour
-	var once sync.Once
-	host.refuse = func(widget string) bool {
-		if strings.Contains(widget, "101 files checked") { // saving works again from the next file on
-			once.Do(unblock)
-			s.retry = 0 // the check that sends this widget reads it next
+	alerted, further := make(chan struct{}), make(chan struct{})
+	await := func(c chan struct{}, what string) {
+		select {
+		case <-c:
+		case <-time.After(5 * time.Second):
+			t.Error(what)
 		}
-		return false
+	}
+	var saving, first, last sync.Once
+	var unblocked atomic.Bool
+	host.hold = func(path, body string) {
+		switch {
+		case path == hookBase+"notify":
+			if !unblocked.Load() {
+				t.Error("alerted before saving worked")
+			}
+			first.Do(func() { // the alert service is slow: the checks carry on meanwhile
+				close(alerted)
+				await(further, "the checks waited for the alert")
+			})
+		case strings.Contains(body, "101 files checked"): // saving works again from the next file on
+			saving.Do(func() {
+				unblocked.Store(true)
+				unblock()
+				s.retry = 0 // the check that sends this widget reads it next
+			})
+		case strings.Contains(body, "201 files checked"):
+			last.Do(func() {
+				await(alerted, "the held alert waited for the scan to end")
+				close(further)
+			})
+		}
 	}
 	if _, err := s.pass(ctx); err != nil {
 		t.Fatal(err)
 	}
 	_, alerts := host.sent()
 	if len(alerts) != 2 || !strings.Contains(alerts[0], "a.mkv") || strings.Contains(alerts[0], "b0") ||
-		!strings.Contains(alerts[1], "150 new") || strings.Contains(alerts[1], "a.mkv") {
+		!strings.Contains(alerts[1], "250 new") || strings.Contains(alerts[1], "a.mkv") {
 		t.Errorf("alerts: %q", alerts)
+	}
+}
+
+// A held alert names neither a file replaced since it was judged nor one already reported.
+func TestHeldAlertSkipsReplacedAndReportedFiles(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	ctx := context.Background()
+	s.held = map[string]int64{}
+	add := func(name string) (path string) {
+		path = filepath.Join(media, name)
+		write(t, path, "not a video")
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := info.ModTime().UnixNano()
+		s.records[path] = record{Result: check.Result{Path: path, Status: check.Bad}, ModTime: at}
+		return path
+	}
+	old := add("old.mkv")
+	s.publish(ctx) // reported before the hold
+	s.held = map[string]int64{}
+	held, replaced := add("held.mkv"), add("replaced.mkv")
+	s.held[held], s.held[replaced] = s.records[held].ModTime, s.records[replaced].ModTime
+	if err := os.Chtimes(replaced, time.Now(), time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	s.sendHeld(ctx)
+	s.sending.Wait()
+	s.publish(ctx)
+	_, alerts := host.sent()
+	if len(alerts) != 3 || !strings.Contains(alerts[0], filepath.Base(old)) ||
+		!strings.Contains(alerts[1], `"text":"held.mkv"`) || !strings.Contains(alerts[2], `"text":"replaced.mkv"`) {
+		t.Errorf("alerts: %q", alerts)
+	}
+}
+
+// Only a full save makes up for one that failed; a check added meanwhile does not.
+func TestAppendingDoesNotMakeUpForAFailedSave(t *testing.T) {
+	media, data := t.TempDir(), t.TempDir()
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data}, map[string]string{"movies": media})
+	ctx := context.Background()
+	r := record{Result: check.Result{Path: filepath.Join(media, "a.mkv")}}
+	unblock := blockWrites(t, data, resultsName)
+	s.saveAll(ctx)
+	s.keep(ctx, r)
+	if s.resultsErr == nil {
+		t.Error("an added check cleared the failed save")
+	}
+	unblock()
+	s.saveAll(ctx)
+	if err := s.out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.keep(ctx, r)
+	if s.saveErr == nil {
+		t.Error("a check that was not added went unnoticed")
+	}
+}
+
+// A check that cannot be added to the results file holds the alert too, even after the report failed first.
+func TestAlertWaitsWhenAppendingFails(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	blockWrites(t, data, reportName)
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	ctx := context.Background()
+	s.saveAll(ctx)
+	if err := s.out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := record{Result: check.Result{Path: filepath.Join(media, "a.mkv"), Status: check.Bad}}
+	s.keep(ctx, r)
+	s.records[r.Path] = r
+	s.publish(ctx)
+	if _, alerts := host.sent(); len(alerts) != 0 {
+		t.Errorf("alerted although the check was not saved: %q", alerts)
+	}
+}
+
+// Stored results that can be read by the next scan are used by it, not checked for again.
+func TestScanReadsResultsBeforeChecking(t *testing.T) {
+	media, data := t.TempDir(), t.TempDir()
+	write(t, filepath.Join(media, "a.mkv"), "not a video")
+	env := func() *scanner {
+		return testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data}, map[string]string{"movies": media})
+	}
+	if _, err := env().pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	restore := hideResults(t, data)
+	s := env()
+	restore()
+	if n, err := s.pass(context.Background()); n != 0 || err != nil {
+		t.Errorf("%d files checked again: %v", n, err)
+	}
+}
+
+// Stored results read after a scan must not bring back, or alert about, files that are gone.
+func TestLateResultsDoNotBringBackDeletedFiles(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	write(t, filepath.Join(media, "keep.mkv"), "not a video")
+	write(t, filepath.Join(media, "gone.mkv"), "not a video")
+	env := func() *scanner {
+		return testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	}
+	ctx := context.Background()
+	if _, err := env().pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	restore := hideResults(t, data)
+	if err := errors.Join(os.Remove(filepath.Join(data, alertedName)), os.Remove(filepath.Join(media, "gone.mkv"))); err != nil {
+		t.Fatal(err)
+	}
+	s := env()
+	s.announce(ctx)
+	if _, err := s.pass(ctx); err == nil {
+		t.Fatal("the results were saved")
+	}
+	restore()
+	s.retry = 0
+	s.saveAgain(ctx)
+	s.publish(ctx)
+	_, alerts := host.sent()
+	if len(alerts) != 2 || strings.Contains(alerts[1], "gone.mkv") || strings.Contains(host.lastWidget(), "gone.mkv") {
+		t.Errorf("alerts: %q, widget: %s", alerts, host.lastWidget())
 	}
 }

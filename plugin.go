@@ -73,7 +73,9 @@ type scanner struct {
 	records map[string]record
 
 	// the damaged files, by modification time, of an alert kept back because of resultsErr; nil when none was
-	held    map[string]int64
+	held map[string]int64
+	// whether the last scan would forget a path, for stored results that are read after it
+	gone    func(path string) bool
 	sending sync.WaitGroup // an alert on its way while the scan carries on
 }
 
@@ -167,6 +169,9 @@ func (s *scanner) reload() error {
 	since := s.records
 	s.records = map[string]record{}
 	err := s.load()
+	if s.gone != nil {
+		maps.DeleteFunc(s.records, func(p string, _ record) bool { return s.gone(p) })
+	}
 	maps.Copy(s.records, since)
 	s.unloaded = err != nil
 	return err
@@ -292,15 +297,13 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	defer s.sending.Wait()
-	if err := s.reload(); err != nil { // before anything is forgotten or listed to check
-		log.Printf("earlier results unreadable: %v", err)
-	}
 	// Forget deleted files and unapproved folders; a dropped mount must not erase what is known.
 	s.recMu.Lock()
-	maps.DeleteFunc(s.records, func(p string, _ record) bool {
+	s.gone = func(p string) bool {
 		_, ok := files[p]
 		return !ok && !under(p, partial) && (located || under(p, complete))
-	})
+	}
+	maps.DeleteFunc(s.records, func(p string, _ record) bool { return s.gone(p) })
 	s.recMu.Unlock()
 	// Without a place to save, files are still checked and kept in memory.
 	s.saveAll(ctx)
@@ -328,15 +331,8 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 					continue // stopped, gone or changing: judge it on a later pass
 				}
 				r := record{Result: res, ModTime: before.ModTime().UnixNano(), Rules: rulesVersion, Checked: time.Now().UTC()}
-				line, err := json.Marshal(r)
 				s.mu.Lock()
-				if err == nil {
-					_, err = s.out.Write(append(line, '\n'))
-				}
-				if err != nil {
-					s.resultsErr = err
-				}
-				s.failed(ctx, err)
+				s.keep(ctx, r)
 				s.recMu.Lock()
 				s.records[p] = r
 				s.recMu.Unlock()
@@ -411,6 +407,18 @@ func (s *scanner) saveAgain(ctx context.Context) bool {
 	}
 	s.saveAll(ctx)
 	return true
+}
+
+// keep adds a finished check to the results file.
+func (s *scanner) keep(ctx context.Context, r record) {
+	line, err := json.Marshal(r)
+	if err == nil {
+		_, err = s.out.Write(append(line, '\n'))
+	}
+	if err != nil {
+		s.resultsErr = err
+	}
+	s.failed(ctx, err)
 }
 
 // failed notes a write that did not work. Only a full save makes up for it.
