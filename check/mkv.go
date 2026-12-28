@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -43,10 +42,58 @@ var (
 	loading sync.Mutex // one index at a time, as a crafted one still takes much memory
 )
 
+// mediaFile is what checkMKV reads; tests stand in one that fails.
+type mediaFile interface {
+	io.ReadSeeker
+	io.ReaderAt
+	Name() string
+}
+
+// source remembers the first real failure to read or seek. The MKV reader ignores some, reads on from the
+// wrong place and reports damage the file does not have.
+type source struct {
+	f      mediaFile
+	failed error
+}
+
+func (s *source) keep(err error) {
+	if s.failed == nil && err != nil && !errors.Is(err, io.EOF) && ioFailure(err) {
+		s.failed = err
+	}
+}
+
+func (s *source) Read(p []byte) (int, error) {
+	n, err := s.f.Read(p)
+	s.keep(err)
+	return n, err
+}
+
+func (s *source) ReadAt(p []byte, off int64) (int, error) {
+	n, err := s.f.ReadAt(p, off)
+	s.keep(err)
+	return n, err
+}
+
+func (s *source) Seek(offset int64, whence int) (int64, error) {
+	n, err := s.f.Seek(offset, whence)
+	s.keep(err)
+	return n, err
+}
+
+// verdict makes the result unknown after a failure, as nothing found by reading the file can be trusted.
+// What was found is kept as notes.
+func (s *source) verdict(r *Result) {
+	if s.failed == nil {
+		return
+	}
+	notes := append([]string{clip("read: " + s.failed.Error())}, append(r.Reasons, r.Notes...)...)
+	r.Status, r.Reasons, r.Notes = Unknown, nil, notes[:min(len(notes), 8)]
+}
+
 // indexReader shows the MKV reader the end of the file once it has read indexLimit bytes. The reader
 // then returns what it has, and the walk over the blocks judges the rest.
 type indexReader struct {
-	f    *os.File // not embedded, as the reader goes around Read when it finds ReadAt
+	f    *source // not embedded, as the reader goes around Read when it finds ReadAt
 	left int
 }
 
@@ -68,7 +115,7 @@ func (i *indexReader) Seek(offset int64, whence int) (int64, error) { return i.f
 // block reader counts one by one without returning.
 type walkReader struct {
 	ctx context.Context
-	f   *os.File
+	f   *source
 	br  *reader.BlockReader
 }
 
@@ -84,8 +131,10 @@ func (w *walkReader) Read(p []byte) (int, error) {
 
 func (w *walkReader) Seek(offset int64, whence int) (int64, error) { return w.f.Seek(offset, whence) }
 
-func checkMKV(ctx context.Context, f *os.File, r *Result) {
-	in := &indexReader{f: f, left: indexLimit}
+func checkMKV(ctx context.Context, f mediaFile, r *Result) {
+	src := &source{f: f}
+	defer src.verdict(r)
+	in := &indexReader{f: src, left: indexLimit}
 	c, err := func() (*mkv.Container, error) {
 		loading.Lock()
 		defer loading.Unlock() // File recovers a panic, which must not leave the lock held
@@ -107,11 +156,11 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 	if c.ResyncedBytes > 0 {
 		r.bad("%d unreadable bytes between elements", c.ResyncedBytes)
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		r.unknown("read: %v", err)
 		return
 	}
-	walk := &walkReader{ctx: ctx, f: f}
+	walk := &walkReader{ctx: ctx, f: src}
 	br, err := reader.NewBlockReader(walk, c.Info.TimecodeScale)
 	if err != nil {
 		if ioFailure(err) {
@@ -242,7 +291,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		r.bad("no video frames")
 	}
 	if reachedEnd {
-		if c.SegmentEnd == lastByte || c.SegmentEnd > lastByte && c.SegmentEnd <= r.Size && (c.SegmentEnd-lastByte <= 4096 || !blankAt(f, lastByte, c.SegmentEnd)) { // muxers may close with a few zeros
+		if c.SegmentEnd == lastByte || c.SegmentEnd > lastByte && c.SegmentEnd <= r.Size && (c.SegmentEnd-lastByte <= 4096 || !blankAt(src, lastByte, c.SegmentEnd)) { // muxers may close with a few zeros
 			if float64(c.DurationMs)*0.98 > float64(lastMs) {
 				r.note("the declared length is %d s, but the file is complete at %d s", c.DurationMs/1000, lastMs/1000)
 			}
@@ -258,7 +307,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 }
 
 // blankAt reports whether the bytes from off, up to 64 KB before end, are all zero.
-func blankAt(f *os.File, off, end int64) bool {
+func blankAt(f io.ReaderAt, off, end int64) bool {
 	b := make([]byte, min(end-off, 1<<16))
 	n, _ := f.ReadAt(b, off)
 	return allZero(b[:n])
