@@ -33,11 +33,14 @@ type tally struct {
 }
 
 // frame checks one frame and counts the result.
-func (t *tally) frame(check func([]byte) error, b []byte) {
-	if len(b) <= 16 {
+func (t *tally) frame(check func([]byte) error, b []byte) { t.count(check(b), len(b)) }
+
+// count adds the result of a frame of size bytes.
+func (t *tally) count(err error, size int) {
+	if size <= 16 {
 		t.tiny++
 	}
-	t.add(check(b))
+	t.add(err)
 }
 
 func (t *tally) add(err error) {
@@ -63,10 +66,15 @@ func (t *tally) add(err error) {
 	}
 }
 
-func (t *tally) report(r *Result) {
+// reportBroken reports only what holds for part of a track: a broken frame stays broken whatever follows.
+func (t *tally) reportBroken(r *Result) {
 	if t.broken > 0 {
 		r.bad("%d of %d video frames are broken: %v", t.broken, t.frames, t.err)
 	}
+}
+
+func (t *tally) report(r *Result) {
+	t.reportBroken(r)
 	switch {
 	case t.odd == 0:
 	case t.odd*2 > t.frames-t.tiny: // most frames differ, so the codec label or layout is unusual rather than damaged
