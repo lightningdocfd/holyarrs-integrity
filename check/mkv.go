@@ -4,11 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/gravity-zero/mkvgo/mkv"
 	"github.com/gravity-zero/mkvgo/mkv/reader"
@@ -32,21 +31,110 @@ const (
 	// could use up the plugin's memory.
 	indexLimit = 1 << 20
 
-	maxTracks = 1000    // tracks one file may hold, and unknown ones its blocks may name
-	maxEmpty  = 1 << 20 // empty blocks; seven bytes can claim 256 of them, which takes hours to walk
+	maxTracks = 1000 // tracks one file may hold, and unknown ones its blocks may name
+
+	// maxStuck is how many stalled index loads may give up their turn. Each still holds its memory, so
+	// without a limit a row of crafted files on a dying disk could use it all up.
+	maxStuck = 1
 )
+
+// maxEmpty is the most empty frames walked. Nine bytes can claim 256 of them, so a small file could take hours.
+// This many take a second or two, and are three days of video at 30 frames a second. A test lowers it.
+var maxEmpty int64 = 1 << 23
 
 var (
 	errIndexTooLarge = errors.New("index is too large to load")
 	errStrays        = errors.New("blocks name too many tracks that do not exist")
 
-	loading sync.Mutex // one index at a time, as a crafted one still takes much memory
+	loading    = make(chan struct{}, 1)        // one index at a time unless one stalls, as a crafted one takes much memory
+	stuck      = make(chan struct{}, maxStuck) // loads that gave up their turn and have not returned
+	stallAfter = time.Minute                   // an index is at most indexLimit bytes, so longer means a hung or very slow disk
 )
+
+// mediaFile is what checkMKV reads; tests stand in one that fails.
+type mediaFile interface {
+	io.ReadSeeker
+	io.ReaderAt
+	Name() string
+}
+
+// source remembers the first real failure to read or seek. The MKV reader ignores some, reads on from the
+// wrong place and reports damage the file does not have.
+type source struct {
+	f      mediaFile
+	failed error
+}
+
+func (s *source) keep(err error) {
+	if s.failed == nil && err != nil && !errors.Is(err, io.EOF) && ioFailure(err) {
+		s.failed = err
+	}
+}
+
+func (s *source) Read(p []byte) (int, error) {
+	n, err := s.f.Read(p)
+	s.keep(err)
+	return n, err
+}
+
+func (s *source) ReadAt(p []byte, off int64) (int, error) {
+	n, err := s.f.ReadAt(p, off)
+	s.keep(err)
+	return n, err
+}
+
+func (s *source) Seek(offset int64, whence int) (int64, error) {
+	n, err := s.f.Seek(offset, whence)
+	s.keep(err)
+	return n, err
+}
+
+// verdict makes the result unknown after a failure, as nothing found by reading the file can be trusted.
+// What was found is kept as notes.
+func (s *source) verdict(r *Result) {
+	if s.failed == nil {
+		return
+	}
+	notes := append([]string{clip("read: " + s.failed.Error())}, append(r.Reasons, r.Notes...)...)
+	r.Status, r.Reasons, r.Notes = Unknown, nil, notes[:min(len(notes), 8)]
+}
+
+// loadIndex runs load when it is its turn, and stops waiting for the turn when ctx ends. A blocked file
+// read cannot be interrupted, so a load that stalls gives its turn to the next one instead.
+func loadIndex(ctx context.Context, load func() (*mkv.Container, error)) (*mkv.Container, error) {
+	select {
+	case loading <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	done, released := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(released)
+		select {
+		case <-done:
+		case <-time.After(stallAfter):
+			select {
+			case stuck <- struct{}{}:
+				<-loading
+				<-done
+				<-stuck
+				return
+			case <-done:
+			}
+		}
+		<-loading
+	}()
+	defer func() { // deferred, as File recovers a panic, which must not keep the turn
+		close(done)
+		<-released
+	}()
+	return load()
+}
 
 // indexReader shows the MKV reader the end of the file once it has read indexLimit bytes. The reader
 // then returns what it has, and the walk over the blocks judges the rest.
 type indexReader struct {
-	f    *os.File // not embedded, as the reader goes around Read when it finds ReadAt
+	f    *source // not embedded, as the reader goes around Read when it finds ReadAt
 	left int
 }
 
@@ -68,7 +156,7 @@ func (i *indexReader) Seek(offset int64, whence int) (int64, error) { return i.f
 // block reader counts one by one without returning.
 type walkReader struct {
 	ctx context.Context
-	f   *os.File
+	f   *source
 	br  *reader.BlockReader
 }
 
@@ -84,13 +172,13 @@ func (w *walkReader) Read(p []byte) (int, error) {
 
 func (w *walkReader) Seek(offset int64, whence int) (int64, error) { return w.f.Seek(offset, whence) }
 
-func checkMKV(ctx context.Context, f *os.File, r *Result) {
-	in := &indexReader{f: f, left: indexLimit}
-	c, err := func() (*mkv.Container, error) {
-		loading.Lock()
-		defer loading.Unlock() // File recovers a panic, which must not leave the lock held
+func checkMKV(ctx context.Context, f mediaFile, r *Result) {
+	src := &source{f: f}
+	defer src.verdict(r)
+	in := &indexReader{f: src, left: indexLimit}
+	c, err := loadIndex(ctx, func() (*mkv.Container, error) {
 		return reader.Read(ctx, in, f.Name(), reader.WithoutAttachmentData())
-	}()
+	})
 	if in.left <= 0 && (err != nil || len(c.Tracks) == 0) || err == nil && len(c.Tracks) > maxTracks {
 		r.unknown("%v", errIndexTooLarge)
 		return
@@ -107,11 +195,11 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 	if c.ResyncedBytes > 0 {
 		r.bad("%d unreadable bytes between elements", c.ResyncedBytes)
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		r.unknown("read: %v", err)
 		return
 	}
-	walk := &walkReader{ctx: ctx, f: f}
+	walk := &walkReader{ctx: ctx, f: src}
 	br, err := reader.NewBlockReader(walk, c.Info.TimecodeScale)
 	if err != nil {
 		if ioFailure(err) {
@@ -128,6 +216,9 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		check  func([]byte) error
 		prefix []byte
 		tally  tally
+
+		blankSeen bool // whether blank holds the result for an empty frame
+		blank     error
 	}
 	videos := map[uint64]*video{}
 	for _, t := range c.Tracks {
@@ -190,7 +281,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		if err != nil {
 			if ioFailure(err) || readerLimit(err, r.Size) || errors.Is(err, errStrays) {
 				for _, v := range videos {
-					v.tally.report(r)
+					v.tally.reportBroken(r) // the other findings depend on the frames not read
 				}
 				r.unknown("read: %v", err)
 				return
@@ -210,9 +301,10 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		if len(blk.Data) == 0 {
 			if empty++; empty > maxEmpty {
 				for _, v := range videos {
-					v.tally.report(r)
+					v.tally.reportBroken(r)
 				}
-				r.unknown("too many empty blocks")
+				// Not unknown, which would pass a file with damage hidden behind the empty frames.
+				r.bad("over %d empty frames, so the rest of the file is not checked", maxEmpty)
 				return
 			}
 		}
@@ -226,12 +318,20 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 			continue
 		}
 		data := blk.Data
-		if len(v.prefix) > 0 {
+		if len(v.prefix) > 0 && (len(data) > 0 || !v.blankSeen) {
 			buf = append(append(buf[:0], v.prefix...), data...)
 			data = buf
 		}
 		before := v.tally.broken
-		if v.tally.frame(v.check, data); before == 0 && v.tally.broken == 1 {
+		if len(blk.Data) > 0 {
+			v.tally.frame(v.check, data)
+		} else { // all alike, and a long stripped header is slow to check millions of times
+			if !v.blankSeen {
+				v.blank, v.blankSeen = v.check(data), true
+			}
+			v.tally.count(v.blank, len(v.prefix))
+		}
+		if before == 0 && v.tally.broken == 1 {
 			r.note("first broken frame at %d s", blk.Timecode/1000)
 		}
 	}
@@ -242,7 +342,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		r.bad("no video frames")
 	}
 	if reachedEnd {
-		if c.SegmentEnd == lastByte || c.SegmentEnd > lastByte && c.SegmentEnd <= r.Size && (c.SegmentEnd-lastByte <= 4096 || !blankAt(f, lastByte, c.SegmentEnd)) { // muxers may close with a few zeros
+		if c.SegmentEnd == lastByte || c.SegmentEnd > lastByte && c.SegmentEnd <= r.Size && (c.SegmentEnd-lastByte <= 4096 || !blankAt(src, lastByte, c.SegmentEnd)) { // muxers may close with a few zeros
 			if float64(c.DurationMs)*0.98 > float64(lastMs) {
 				r.note("the declared length is %d s, but the file is complete at %d s", c.DurationMs/1000, lastMs/1000)
 			}
@@ -258,7 +358,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 }
 
 // blankAt reports whether the bytes from off, up to 64 KB before end, are all zero.
-func blankAt(f *os.File, off, end int64) bool {
+func blankAt(f io.ReaderAt, off, end int64) bool {
 	b := make([]byte, min(end-off, 1<<16))
 	n, _ := f.ReadAt(b, off)
 	return allZero(b[:n])
