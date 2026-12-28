@@ -452,3 +452,105 @@ func TestHeldAlertGoesOutWhilePaused(t *testing.T) {
 	cancel()
 	<-stopped
 }
+
+// Only the results file holds alerts back: a report that cannot be written does not.
+func TestAlertDoesNotWaitForTheReport(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	write(t, filepath.Join(media, "a.mkv"), "not a video")
+	blockWrites(t, data, reportName)
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	s.announce(context.Background())
+	if _, err := s.pass(context.Background()); err == nil {
+		t.Fatal("the report was written")
+	}
+	if _, alerts := host.sent(); len(alerts) != 1 {
+		t.Errorf("%d alerts, want 1: %q", len(alerts), alerts)
+	}
+	if !strings.Contains(host.lastWidget(), unsavedNote) {
+		t.Errorf("widget: %s", host.lastWidget())
+	}
+}
+
+// Stored results that cannot be read for a while are neither overwritten nor alerted past.
+func TestUnreadableResultsAreNotOverwritten(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	write(t, filepath.Join(media, "a.mkv"), "not a video")
+	env := func() *scanner {
+		return testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	}
+	ctx := context.Background()
+	if _, err := env().pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	results, keep := filepath.Join(data, resultsName), filepath.Join(data, "keep")
+	report, err := os.ReadFile(filepath.Join(data, reportName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A link to itself cannot be opened, even by root, yet a save would replace it.
+	if err := os.Rename(results, keep); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(resultsName, results); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(data, alertedName)); err != nil { // an alert is due
+		t.Fatal(err)
+	}
+	s := env()
+	s.announce(ctx)
+	s.report(ctx)
+	if info, err := os.Lstat(results); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the stored results were overwritten: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(data, reportName)); string(got) != string(report) {
+		t.Errorf("report: %q", got)
+	}
+	if _, alerts := host.sent(); len(alerts) != 1 { // the first scan's only
+		t.Fatalf("alerted before saving is known to work: %q", alerts)
+	}
+	if err := os.Rename(keep, results); err != nil {
+		t.Fatal(err)
+	}
+	s.retry = 0
+	s.saveAgain(ctx)
+	if len(s.records) != 1 || s.saveErr != nil {
+		t.Fatalf("%d records after reading again: %v", len(s.records), s.saveErr)
+	}
+	s.publish(ctx)
+	if _, alerts := host.sent(); len(alerts) != 2 {
+		t.Errorf("%d alerts, want 2: %q", len(alerts), alerts)
+	}
+}
+
+// A held alert goes out as soon as a check saves again, not when the scan ends, and no file is named twice.
+func TestHeldAlertGoesOutDuringAScan(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	write(t, filepath.Join(media, "a.mkv"), "not a video")
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	ctx := context.Background()
+	unblock := blockWrites(t, data, resultsName)
+	if _, err := s.pass(ctx); err == nil {
+		t.Fatal("the results were saved")
+	}
+	for i := range 150 {
+		write(t, filepath.Join(media, fmt.Sprintf("b%03d.mkv", i)), "not a video")
+	}
+	s.jobs, s.retry = 1, time.Hour
+	var once sync.Once
+	host.refuse = func(widget string) bool {
+		if strings.Contains(widget, "101 files checked") { // saving works again from the next file on
+			once.Do(unblock)
+			s.retry = 0 // the check that sends this widget reads it next
+		}
+		return false
+	}
+	if _, err := s.pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, alerts := host.sent()
+	if len(alerts) != 2 || !strings.Contains(alerts[0], "a.mkv") || strings.Contains(alerts[0], "b0") ||
+		!strings.Contains(alerts[1], "150 new") || strings.Contains(alerts[1], "a.mkv") {
+		t.Errorf("alerts: %q", alerts)
+	}
+}

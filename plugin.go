@@ -50,8 +50,9 @@ type scanner struct {
 	checkDownloads bool
 	notes          []string  // folder mistakes, guarded by recMu
 	filmsElsewhere bool      // the last folder check that worked found no film in place
-	saveErr        error     // why results cannot be saved just now
-	held           bool      // the last publish kept its alert back because of saveErr
+	saveErr        error     // why results or the report cannot be saved just now
+	resultsErr     error     // why the results file cannot; alerts wait for this one only
+	unloaded       bool      // the stored results could not be read, so they must not be overwritten
 	tried          time.Time // when saving was last tried
 	retry          time.Duration
 	out            *os.File // the results file, a line for each finished check
@@ -70,6 +71,10 @@ type scanner struct {
 	mu      sync.Mutex
 	recMu   sync.RWMutex // guards changes to records against the page's reads
 	records map[string]record
+
+	// the damaged files, by modification time, of an alert kept back because of resultsErr; nil when none was
+	held    map[string]int64
+	sending sync.WaitGroup // an alert on its way while the scan carries on
 }
 
 // parseHours reads "all" or "start-end" in 24-hour time.
@@ -120,8 +125,9 @@ func newScanner(getenv func(string) string) (*scanner, error) {
 	if s.from, s.to, err = parseHours(getenv("HOLYARRS_PLUGIN_SETTING_HOURS")); err != nil {
 		log.Printf("%v; running at all hours", err)
 	}
-	if err := s.load(); err != nil { // only a cache, so the files are checked again
-		log.Printf("earlier results unreadable, starting again: %v", err)
+	if err := s.load(); err != nil { // the file may be readable later, so it is left as it is
+		s.unloaded = true
+		log.Printf("earlier results unreadable: %v", err)
 	}
 	return s, nil
 }
@@ -149,6 +155,21 @@ func (s *scanner) load() error {
 			return err
 		}
 	}
+}
+
+// reload reads the stored results if that has not worked yet. What was checked since is newer and stays.
+func (s *scanner) reload() error {
+	if !s.unloaded {
+		return nil
+	}
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
+	since := s.records
+	s.records = map[string]record{}
+	err := s.load()
+	maps.Copy(s.records, since)
+	s.unloaded = err != nil
+	return err
 }
 
 // find lists the video files, the folders not read in full or found empty, and whether every folder was located.
@@ -230,7 +251,7 @@ func (s *scanner) waitForHours(ctx context.Context) bool {
 		}
 		s.mu.Lock()
 		// A check still running when the pause began may have been what saved again.
-		if s.saveAgain(ctx) || s.held && s.saveErr == nil {
+		if s.saveAgain(ctx) || s.held != nil && s.resultsErr == nil {
 			s.publish(ctx)
 		}
 		s.mu.Unlock()
@@ -270,6 +291,10 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	if ctx.Err() != nil {
 		return 0, nil
 	}
+	defer s.sending.Wait()
+	if err := s.reload(); err != nil { // before anything is forgotten or listed to check
+		log.Printf("earlier results unreadable: %v", err)
+	}
 	// Forget deleted files and unapproved folders; a dropped mount must not erase what is known.
 	s.recMu.Lock()
 	maps.DeleteFunc(s.records, func(p string, _ record) bool {
@@ -308,6 +333,9 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 				if err == nil {
 					_, err = s.out.Write(append(line, '\n'))
 				}
+				if err != nil {
+					s.resultsErr = err
+				}
 				s.failed(ctx, err)
 				s.recMu.Lock()
 				s.records[p] = r
@@ -322,6 +350,7 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 					s.failed(ctx, s.writeReport())
 				}
 				s.saveAgain(ctx)
+				s.sendHeld(ctx)
 				s.mu.Unlock()
 			}
 		})
@@ -364,10 +393,15 @@ func (s *scanner) save() error {
 // three below are for the caller that holds s.mu or is the only goroutine.
 func (s *scanner) saveAll(ctx context.Context) {
 	s.out.Close() // harmless when none is open
-	err := errors.Join(s.save(), s.writeReport())
+	err := s.reload()
+	if err == nil {
+		err = s.save()
+	}
+	// Appending keeps what is stored, so it goes on while that cannot be read.
 	var openErr error
 	s.out, openErr = os.OpenFile(filepath.Join(s.data, resultsName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	s.saved(ctx, errors.Join(err, openErr))
+	s.resultsErr = errors.Join(err, openErr)
+	s.saved(ctx, errors.Join(s.resultsErr, s.writeReport()))
 }
 
 // saveAgain tries once more when results could not be saved a while ago, and says whether it tried.
@@ -406,6 +440,9 @@ func (s *scanner) report(ctx context.Context) {
 }
 
 func (s *scanner) writeReport() error {
+	if s.unloaded {
+		return nil // the report from before says more than one without the stored results
+	}
 	count := map[check.Status]int{}
 	var bad, unjudged strings.Builder
 	for _, p := range slices.Sorted(maps.Keys(s.records)) {
