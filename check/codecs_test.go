@@ -409,3 +409,19 @@ func openClosed(t *testing.T) *os.File {
 	f.Close()
 	return f
 }
+
+// An index the checker cannot fully read must not stop it reading the fragments.
+func TestFragmentsAreReadWhenAlreadyUnknown(t *testing.T) {
+	good := cat([]byte{0, 0, 1, 0xb6}, fill(100))
+	for name, last := range map[string][]byte{"good": good, "broken": make([]byte, 104)} {
+		want := Unknown
+		if name == "broken" {
+			want = Bad
+		}
+		init, f := fragMP4(0x20000, 0, last)
+		// The video track has no chunk offset table, which makes the result unknown before any fragment.
+		i := bytes.Index(init, []byte("stco"))
+		copy(init[i:], "free")
+		verdict(t, name+".mp4", cat(init, cat(f...)), want)
+	}
+}
