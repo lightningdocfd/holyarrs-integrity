@@ -240,6 +240,14 @@ func (s *scanner) widget(ctx context.Context) (bad []record, retry bool) {
 // alertKey is a path as JSON keeps it, which replaces bytes that are not UTF-8.
 func alertKey(path string) string { return string([]rune(path)) }
 
+// forgets returns the test for a path that a scan did not find, in a folder that it can speak for.
+func forgets(files map[string]fs.FileInfo, complete, partial []string, located bool) func(string) bool {
+	return func(p string) bool {
+		_, ok := files[p]
+		return !ok && !under(p, partial) && (located || under(p, complete))
+	}
+}
+
 func alertKeys(paths []string) (keys []string) {
 	for _, p := range paths {
 		keys = append(keys, alertKey(p))
