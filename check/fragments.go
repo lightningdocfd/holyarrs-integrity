@@ -118,6 +118,8 @@ func (m *mp4File) fragments(top map[string][][]byte, moofs []moof, tracks map[ui
 			info[be.Uint32(trex[4:])].trex = trex
 		}
 	}
+	// Deferred as well, so that a check which stops early judges the offsets it saw the same way.
+	defer m.misplaced(info)
 	for _, mf := range moofs {
 		if m.ctx.Err() != nil {
 			m.r.unknown("stopped")
@@ -139,19 +141,14 @@ func (m *mp4File) fragments(top map[string][][]byte, moofs []moof, tracks map[ui
 		}
 	}
 
-	all, outside, end := int64(0), int64(0), 0.0
+	if m.misplaced(info) {
+		return
+	}
+	end := 0.0
 	for _, t := range info {
-		all, outside = all+t.total, outside+t.outside
 		if t.scale > 0 {
 			end = max(end, float64(t.end)/t.scale)
 		}
-	}
-	if all > 0 && outside == all && len(m.mdat) > 0 {
-		for _, t := range info {
-			t.outside = 0
-		}
-		m.r.unknown("fragment offsets are not understood")
-		return
 	}
 	want := sidx
 	if scale, ok := versioned(first(top["mvhd"]), 12, 20); ok && scale > 0 && len(mvex["mehd"]) > 0 {
@@ -162,6 +159,23 @@ func (m *mp4File) fragments(top map[string][][]byte, moofs []moof, tracks map[ui
 	} else {
 		m.r.note("fragmented file without a declared length: a cut between fragments cannot be detected")
 	}
+}
+
+// misplaced reports whether every sample counted so far misses the media data. That means the
+// offsets were misread, so the counts are dropped and the file is not judged by them.
+func (m *mp4File) misplaced(info map[uint32]*fragTrack) bool {
+	all, outside := int64(0), int64(0)
+	for _, t := range info {
+		all, outside = all+t.total, outside+t.outside
+	}
+	if all == 0 || outside != all || len(m.mdat) == 0 {
+		return false
+	}
+	for _, t := range info {
+		t.outside = 0
+	}
+	m.r.unknown("fragment offsets are not understood")
+	return true
 }
 
 // namedBoxes is boxes that also rejects unreadable box names.
