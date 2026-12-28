@@ -51,6 +51,7 @@ type scanner struct {
 	notes          []string  // folder mistakes, guarded by recMu
 	filmsElsewhere bool      // the last folder check that worked found no film in place
 	saveErr        error     // why results cannot be saved just now
+	held           bool      // the last publish kept its alert back because of saveErr
 	tried          time.Time // when saving was last tried
 	retry          time.Duration
 	out            *os.File // the results file, a line for each finished check
@@ -228,7 +229,8 @@ func (s *scanner) waitForHours(ctx context.Context) bool {
 		case <-time.After(min(time.Minute, s.retry)):
 		}
 		s.mu.Lock()
-		if s.saveAgain(ctx) {
+		// A check still running when the pause began may have been what saved again.
+		if s.saveAgain(ctx) || s.held && s.saveErr == nil {
 			s.publish(ctx)
 		}
 		s.mu.Unlock()
@@ -433,6 +435,7 @@ func replaceFile(path, content string) error {
 
 // announce sends the widget, as every start must, trying for a minute while HolyArrs is still starting.
 func (s *scanner) announce(ctx context.Context) {
+	s.saveAll(ctx) // a restart must not let an alert out before it is known that results can be saved
 	for wait := time.Second; ; wait *= 2 {
 		s.checkSetup(ctx)
 		if !s.publish(ctx) || wait > 32*time.Second {

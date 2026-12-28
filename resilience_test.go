@@ -386,3 +386,69 @@ func TestCarriesTimeZones(t *testing.T) {
 		t.Errorf("the plugin does not hold time/tzdata: %v %s", err, out)
 	}
 }
+
+// Alerts wait while results cannot be saved, across a restart too, and then go out once.
+func TestAlertWaitsUntilResultsAreSaved(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	write(t, filepath.Join(media, "a.mkv"), "not a video")
+	unblock := blockWrites(t, data, resultsName)
+	env := func() *scanner {
+		return testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	}
+	noAlert := func(when string) {
+		t.Helper()
+		if _, alerts := host.sent(); len(alerts) != 0 {
+			t.Fatalf("%s: alerted while results cannot be saved: %q", when, alerts)
+		}
+	}
+	ctx := context.Background()
+	s := env()
+	if _, err := s.pass(ctx); err == nil {
+		t.Fatal("the results were saved")
+	}
+	noAlert("after the scan")
+
+	// The finished check was still appended to the results file, so a restart knows of it.
+	s = env()
+	if len(s.records) != 1 {
+		t.Fatalf("%d records after a restart", len(s.records))
+	}
+	s.announce(ctx)
+	noAlert("after a restart")
+
+	unblock()
+	s.retry = 0
+	if !s.saveAgain(ctx) {
+		t.Fatal("saving was not tried again")
+	}
+	s.publish(ctx)
+	s.publish(ctx)
+	env().announce(ctx)
+	if _, alerts := host.sent(); len(alerts) != 1 {
+		t.Errorf("%d alerts, want 1: %q", len(alerts), alerts)
+	}
+}
+
+// A check that finishes during a pause may be what saves again; the held alert must not wait for the hours.
+func TestHeldAlertGoesOutWhilePaused(t *testing.T) {
+	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	write(t, filepath.Join(media, "a.mkv"), "not a video")
+	unblock := blockWrites(t, data, resultsName)
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := s.pass(ctx); err == nil {
+		t.Fatal("the results were saved")
+	}
+	unblock()
+	s.retry = 0
+	s.saveAgain(ctx) // as the running check does, without publishing
+	s.retry = time.Millisecond
+	s.from = (time.Now().Hour() + 3) % 24
+	s.to = (s.from + 1) % 24
+	stopped := make(chan error, 1)
+	go func() { s.waitForHours(ctx); stopped <- nil }()
+	waitUntil(t, "the held alert", stopped, func() bool { _, alerts := host.sent(); return len(alerts) > 0 })
+	cancel()
+	<-stopped
+}
