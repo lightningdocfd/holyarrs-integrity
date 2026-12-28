@@ -63,6 +63,8 @@ If the plugin cannot save its results, for example on a full disk, it keeps chec
 
 If the stored results (`results.jsonl`) cannot be read, for example because of its owner, its mode or a bad sector, alerts wait too. After 6 failed tries at least 10 minutes apart, about an hour, the plugin renames the file to `results.unreadable.jsonl` (with a number if that name is taken), starts a new one and says so on the widget until it restarts. The old file is not deleted. If it cannot be renamed either, alerts keep waiting and the widget says so. A restart starts the count again.
 
+While the data folder is missing, nothing is saved and no try is counted. If another folder appears in its place while the plugin runs, such as a disk mounted over an empty mount point, the stored results there are read before anything is saved over them.
+
 ## Checking downloads before import
 
 Off until you turn on **Check downloads** and give the plugin your `downloads` folder. That folder is never part of the library scan. HolyArrs shows the warning **Can stop imports** for this permission.

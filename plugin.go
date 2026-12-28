@@ -61,6 +61,7 @@ type scanner struct {
 	head           string   // the totals last written to the log
 	fullDetails    bool     // the widget shows every reason instead of a short phrase
 	data           string
+	folder         fs.FileInfo // the data folder the stored results were last read from
 	folders        map[string]string
 	jobs           int
 	from           int // first hour the plugin may run; from == to means always

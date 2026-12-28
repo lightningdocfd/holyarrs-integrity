@@ -198,3 +198,87 @@ func TestPartlyReadResultsDoNotCountAsNewer(t *testing.T) {
 		t.Errorf("modification time %d, want the stored %d", got, want)
 	}
 }
+
+// move renames a folder, to take it away or bring it back.
+func move(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// storedFiles fails the test unless the results file still has both of the files scanned.
+func storedFiles(t *testing.T, media, data string) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(data, resultsName))
+	for _, name := range []string{"a.mkv", "b.mkv"} {
+		if !strings.Contains(string(got), filepath.Join(media, name)) {
+			t.Errorf("stored results lost %s: %q %v", name, got, err)
+		}
+	}
+}
+
+// A data folder that is away is not one without results, and no reason to rename them.
+func TestAwayDataFolderKeepsResults(t *testing.T) {
+	for _, when := range []string{"at start", "while unreadable"} {
+		t.Run(when, func(t *testing.T) {
+			media, data, _, env := scannedTwice(t)
+			away := data + ".away"
+			var s *scanner
+			if when == "at start" {
+				move(t, data, away)
+				s = env()
+			} else {
+				restore := failReads(t, "")
+				s = env()
+				move(t, data, away)
+				restore()
+			}
+			s.retry = 0
+			for range readTries + 2 {
+				s.saveAll(context.Background())
+			}
+			if !s.unloaded || s.stuck || s.setAside != "" || s.resultsErr == nil {
+				t.Errorf("unloaded %v, stuck %v, set aside %q, error %v", s.unloaded, s.stuck, s.setAside, s.resultsErr)
+			}
+			move(t, away, data)
+			s.saveAll(context.Background())
+			if s.unloaded || s.resultsErr != nil || len(s.records) != 2 {
+				t.Errorf("after return: unloaded %v, error %v, %d records", s.unloaded, s.resultsErr, len(s.records))
+			}
+			storedFiles(t, media, data)
+		})
+	}
+}
+
+// A disk mounted over the empty folder seen until then has its results read, not replaced. So does one that
+// drops and comes back.
+func TestDataFolderThatChangesIsReadAgain(t *testing.T) {
+	media, data, _, env := scannedTwice(t)
+	disk := data + ".disk"
+	move(t, data, disk)
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := env() // the empty mount point looks like a first run
+	c := filepath.Join(media, "c.mkv")
+	s.records[c] = record{Result: check.Result{Path: c, Status: check.Bad}}
+	ctx := context.Background()
+	s.saveAll(ctx)
+	if got, err := os.ReadFile(filepath.Join(data, resultsName)); !strings.Contains(string(got), c) {
+		t.Fatalf("first run not saved: %q %v", got, err)
+	}
+	empty := data + ".empty"
+	for range 2 {
+		move(t, data, empty) // mounted
+		move(t, disk, data)
+		s.saveAll(ctx)
+		storedFiles(t, media, data)
+		if got, _ := os.ReadFile(filepath.Join(data, resultsName)); !strings.Contains(string(got), c) || s.resultsErr != nil {
+			t.Errorf("check made meanwhile lost: %q %v", got, s.resultsErr)
+		}
+		move(t, data, disk) // dropped
+		move(t, empty, data)
+		s.saveAll(ctx)
+	}
+}
