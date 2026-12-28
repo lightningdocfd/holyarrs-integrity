@@ -425,3 +425,32 @@ func TestFragmentsAreReadWhenAlreadyUnknown(t *testing.T) {
 		verdict(t, name+".mp4", cat(init, cat(f...)), want)
 	}
 }
+
+// stopAfter is a context that is cancelled once it has been asked a number of times.
+type stopAfter struct {
+	context.Context
+	left int
+}
+
+func (c *stopAfter) Err() error {
+	if c.left--; c.left < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A check stopped part way through the fragments has not seen the whole file, so must not call it short.
+func TestStoppedFragmentCheckIsNotDamage(t *testing.T) {
+	// One fragment of five 20 s samples, so stopping in it leaves far more unread than the duration check forgives.
+	init, f := fragMP4(0x20000, 100, nil)
+	binary.BigEndian.PutUint32(init[bytes.Index(init, []byte("trex"))+16:], 100) // sample duration, at 5 units a second
+	p := filepath.Join(t.TempDir(), "a.mp4")
+	if err := os.WriteFile(p, cat(init, f[0]), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for n := range 100 {
+		if r := File(&stopAfter{context.Background(), n}, p); r.Status == Bad {
+			t.Fatalf("stopped after %d: %v", n, r.Reasons)
+		}
+	}
+}
