@@ -132,7 +132,7 @@ func TestResultsThatCannotBeRenamed(t *testing.T) {
 	if err := os.Remove(filepath.Join(data, alertedName)); err != nil {
 		t.Fatal(err)
 	}
-	failReads(t, "")
+	restore := failReads(t, "")
 	rename := renameResults
 	t.Cleanup(func() { renameResults = rename })
 	renameResults = func(string, string) error { return os.ErrPermission }
@@ -151,6 +151,11 @@ func TestResultsThatCannotBeRenamed(t *testing.T) {
 	}
 	if w := host.lastWidget(); !strings.Contains(w, "cannot be read or renamed") {
 		t.Errorf("widget: %s", w)
+	}
+	restore()
+	s.saveAll(ctx)
+	if s.stuck || s.unloaded {
+		t.Errorf("once read: stuck %v, unloaded %v", s.stuck, s.unloaded)
 	}
 }
 
@@ -327,5 +332,185 @@ func TestPartlyReadResultsDoNotCountAsNewer(t *testing.T) {
 	}
 	if got := s.records[a].ModTime; got != want {
 		t.Errorf("modification time %d, want the stored %d", got, want)
+	}
+}
+
+// move renames a folder, to take it away or bring it back.
+func move(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// storedFiles fails the test unless the results file still has both of the files scanned.
+func storedFiles(t *testing.T, media, data string) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(data, resultsName))
+	for _, name := range []string{"a.mkv", "b.mkv"} {
+		if !strings.Contains(string(got), filepath.Join(media, name)) {
+			t.Errorf("stored results lost %s: %q %v", name, got, err)
+		}
+	}
+}
+
+// A data folder that is away is not one without results, and no reason to rename them.
+func TestAwayDataFolderKeepsResults(t *testing.T) {
+	for _, when := range []string{"at start", "while unreadable"} {
+		t.Run(when, func(t *testing.T) {
+			media, data, _, env := scannedTwice(t)
+			away := data + ".away"
+			var s *scanner
+			if when == "at start" {
+				move(t, data, away)
+				s = env()
+			} else {
+				restore := failReads(t, "")
+				s = env()
+				move(t, data, away)
+				restore()
+			}
+			s.retry = 0
+			for range readTries + 2 {
+				s.saveAll(context.Background())
+			}
+			if !s.unloaded || s.stuck || s.setAside != "" || s.resultsErr == nil {
+				t.Errorf("unloaded %v, stuck %v, set aside %q, error %v", s.unloaded, s.stuck, s.setAside, s.resultsErr)
+			}
+			move(t, away, data)
+			s.saveAll(context.Background())
+			if s.unloaded || s.resultsErr != nil || len(s.records) != 2 {
+				t.Errorf("after return: unloaded %v, error %v, %d records", s.unloaded, s.resultsErr, len(s.records))
+			}
+			storedFiles(t, media, data)
+		})
+	}
+}
+
+// A disk mounted over the empty folder seen until then has its results read, not replaced. So does one that
+// drops and comes back.
+func TestDataFolderThatChangesIsReadAgain(t *testing.T) {
+	media, data, _, env := scannedTwice(t)
+	disk := data + ".disk"
+	move(t, data, disk)
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := env() // the empty mount point looks like a first run
+	c := filepath.Join(media, "c.mkv")
+	s.records[c] = record{Result: check.Result{Path: c, Status: check.Bad}}
+	ctx := context.Background()
+	s.saveAll(ctx)
+	if got, err := os.ReadFile(filepath.Join(data, resultsName)); !strings.Contains(string(got), c) {
+		t.Fatalf("first run not saved: %q %v", got, err)
+	}
+	empty := data + ".empty"
+	for range 2 {
+		move(t, data, empty) // mounted
+		move(t, disk, data)
+		s.saveAll(ctx)
+		storedFiles(t, media, data)
+		if got, _ := os.ReadFile(filepath.Join(data, resultsName)); !strings.Contains(string(got), c) || s.resultsErr != nil {
+			t.Errorf("check made meanwhile lost: %q %v", got, s.resultsErr)
+		}
+		move(t, data, disk) // dropped
+		move(t, empty, data)
+		s.saveAll(ctx)
+	}
+}
+
+// otherFolder puts an empty folder where the data folder was and returns where that one went.
+func otherFolder(t *testing.T, data, as string) (away string) {
+	t.Helper()
+	away = data + as
+	move(t, data, away)
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return away
+}
+
+// Tries at one folder's file say nothing about another's, nor do tries while the folder goes away.
+func TestFailedReadsBelongToOneFolder(t *testing.T) {
+	_, data, _, env := scannedTwice(t)
+	failReads(t, "")
+	s := env()
+	s.retry = 0
+	ctx := context.Background()
+	for range readTries - 1 {
+		s.saveAll(ctx)
+	}
+	real := openResults
+	openResults = func(path string) (io.ReadCloser, error) { // gone during the read
+		move(t, data, data+".gone")
+		defer func() { openResults = real }()
+		return real(path)
+	}
+	s.saveAll(ctx)
+	if s.readFails != readTries-1 || s.stuck {
+		t.Errorf("a folder that went away counted: %d tries, stuck %v", s.readFails, s.stuck)
+	}
+	move(t, data+".gone", data)
+	otherFolder(t, data, ".first")
+	s.saveAll(ctx)
+	if s.readFails != 1 || s.setAside != "" {
+		t.Errorf("another folder: %d tries, set aside %q", s.readFails, s.setAside)
+	}
+}
+
+// A folder that appears after the results were set aside is read like any other, not saved over.
+func TestSetAsideThenAnotherFolder(t *testing.T) {
+	media, data, _, env := scannedTwice(t)
+	disk := data + ".disk"
+	move(t, data, disk)
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(data, resultsName), "")
+	restore := failReads(t, "")
+	s := env()
+	s.retry = 0
+	ctx := context.Background()
+	for range readTries {
+		s.saveAll(ctx)
+	}
+	if s.setAside == "" {
+		t.Fatal("not set aside")
+	}
+	restore()
+	move(t, data, data+".empty")
+	move(t, disk, data)
+	s.saveAll(ctx)
+	storedFiles(t, media, data)
+}
+
+// What the folder that appears holds wins over an older check of the same file.
+func TestNewerStoredResultWins(t *testing.T) {
+	media, data, _, env := scannedTwice(t)
+	s := env() // read from a folder with results
+	a := filepath.Join(media, "a.mkv")
+	old := s.records[a]
+	old.ModTime, old.Checked = 1, old.Checked.Add(-time.Hour)
+	s.records[a] = old
+	stored, err := os.ReadFile(filepath.Join(data, resultsName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherFolder(t, data, ".old")
+	write(t, filepath.Join(data, resultsName), string(stored))
+	s.saveAll(context.Background())
+	if s.records[a].ModTime == 1 {
+		t.Error("an older check replaced the stored one")
+	}
+	storedFiles(t, media, data)
+}
+
+// The widget says the folder is what is missing, not that the file will be renamed.
+func TestAwayDataFolderWidget(t *testing.T) {
+	_, data, host, env := scannedTwice(t)
+	move(t, data, data+".away")
+	env().saveAll(context.Background())
+	if w := host.lastWidget(); !strings.Contains(w, "data folder cannot be reached") || strings.Contains(w, "renamed") {
+		t.Errorf("widget: %s", w)
 	}
 }
