@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -163,7 +164,8 @@ func TestFreshStartDoesNotRepeatAlerts(t *testing.T) {
 	if err := saveAlerted(filepath.Join(data, alertedName), seen); err != nil {
 		t.Fatal(err)
 	}
-	s.gone = func(p string) bool { return strings.HasPrefix(p, "/read/") }
+	found := map[string]fs.FileInfo{"/read/\xff.mkv": nil}
+	s.keyGone = forgets(byAlertKey(found), []string{"/read"}, []string{"/away"}, true)
 	s.records["/read/new.mkv"] = record{Result: check.Result{Path: "/read/new.mkv", Status: check.Bad}}
 	s.publish(context.Background()) // a new file, so the alert list is written again
 	b, err := os.ReadFile(filepath.Join(data, alertedName))
@@ -178,6 +180,63 @@ func TestFreshStartDoesNotRepeatAlerts(t *testing.T) {
 	if !maps.Equal(got, want) {
 		t.Errorf("alert list %v, want %v", got, want)
 	}
+}
+
+// A name that is not UTF-8 is forgotten once its file is deleted, so the same copy coming back is announced.
+// Until then it is kept, also while its folder is away, and alert lists from before still match.
+func TestAlertListForgetsDeletedNonUTF8Names(t *testing.T) {
+	// The folder is a link to a name that is not UTF-8 either, so folders must be compared as the list keeps them.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	media, link := filepath.Join(base, "films\xff"), filepath.Join(base, "movies")
+	if err := os.Mkdir(media, 0o700); err != nil {
+		t.Skipf("this filesystem takes only UTF-8 names: %v", err)
+	}
+	if err := os.Symlink(media, link); err != nil {
+		t.Fatal(err)
+	}
+	data, host := t.TempDir(), newRecorder(t)
+	film := filepath.Join(media, "am\xe9lie.mkv")
+	// Each pass starts afresh, reading the alert list and the stored results as a restart does.
+	pass := func(alerts int, when string) {
+		t.Helper()
+		s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": link})
+		if _, err := s.pass(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if _, got := host.sent(); len(got) != alerts {
+			t.Fatalf("%s: %d alerts, want %d: %q", when, len(got), alerts, got)
+		}
+	}
+	write(t, film, "not a video")
+	info, err := os.Stat(film)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass(1, "found")
+	pass(1, "unchanged")
+	away := filepath.Join(base, "away.mkv")
+	if err := os.Rename(film, away); err != nil { // as an unmounted drive leaves it: there, and empty
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(base, "other.mkv"), "not a video")
+	pass(1, "folder away")
+	if err := os.Rename(away, film); err != nil {
+		t.Fatal(err)
+	}
+	pass(1, "folder back")
+	if err := os.Remove(film); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(media, "other.mkv"), "not a video") // a new alert writes the list again
+	pass(2, "deleted")
+	write(t, film, "not a video")
+	if err := os.Chtimes(film, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	pass(3, "the same copy is back")
 }
 
 // Lines read before a failure may be older than the stored ones, so they must not replace them.

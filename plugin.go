@@ -78,7 +78,8 @@ type scanner struct {
 	held map[string]int64
 	// whether the last scan would forget a path, for stored results that are read after it
 	gone    func(path string) bool
-	sending sync.WaitGroup // an alert on its way while the scan carries on
+	keyGone func(key string) bool // the same for a path as the alert list keeps it
+	sending sync.WaitGroup        // an alert on its way while the scan carries on
 }
 
 // parseHours reads "all" or "start-end" in 24-hour time.
@@ -200,6 +201,14 @@ func under(path string, roots []string) bool {
 	return slices.ContainsFunc(roots, func(r string) bool { return strings.HasPrefix(path, strings.TrimSuffix(r, "/")+"/") })
 }
 
+// forgets returns the test for a path that a scan did not find, in a folder that it can speak for.
+func forgets(files map[string]fs.FileInfo, complete, partial []string, located bool) func(string) bool {
+	return func(p string) bool {
+		_, ok := files[p]
+		return !ok && !under(p, partial) && (located || under(p, complete))
+	}
+}
+
 func (s *scanner) current(path string, info fs.FileInfo) bool {
 	r, ok := s.records[path]
 	return ok && r.Status != check.Unknown && r.Rules == rulesVersion && r.Size == info.Size() && r.ModTime == info.ModTime().UnixNano()
@@ -258,10 +267,8 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	defer s.sending.Wait()
 	// Forget deleted files and unapproved folders; a dropped mount must not erase what is known.
 	s.recMu.Lock()
-	s.gone = func(p string) bool {
-		_, ok := files[p]
-		return !ok && !under(p, partial) && (located || under(p, complete))
-	}
+	s.gone = forgets(files, complete, partial, located)
+	s.keyGone = forgets(byAlertKey(files), alertKeys(complete), alertKeys(partial), located)
 	maps.DeleteFunc(s.records, func(p string, _ record) bool { return s.gone(p) })
 	s.recMu.Unlock()
 	// Without a place to save, files are still checked and kept in memory.

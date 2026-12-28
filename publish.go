@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"maps"
 	"net/http"
@@ -17,7 +18,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
@@ -240,6 +240,21 @@ func (s *scanner) widget(ctx context.Context) (bad []record, retry bool) {
 // alertKey is a path as JSON keeps it, which replaces bytes that are not UTF-8.
 func alertKey(path string) string { return string([]rune(path)) }
 
+func alertKeys(paths []string) (keys []string) {
+	for _, p := range paths {
+		keys = append(keys, alertKey(p))
+	}
+	return keys
+}
+
+func byAlertKey(files map[string]fs.FileInfo) map[string]fs.FileInfo {
+	keyed := map[string]fs.FileInfo{}
+	for p, info := range files {
+		keyed[alertKey(p)] = info
+	}
+	return keyed
+}
+
 // alert sends one message about the newly damaged files.
 func (s *scanner) alert(ctx context.Context, bad []record) {
 	if send := s.prepareAlert(ctx, bad, nil); send != nil {
@@ -259,15 +274,17 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 		}
 	}
 	now := map[string]int64{}
+	known := map[string]bool{}
 	for p, r := range s.records { // remember files that cannot be judged just now
-		if at, ok := before[alertKey(p)]; ok && r.Status == check.Unknown {
-			now[alertKey(p)] = at
+		key := alertKey(p)
+		known[key] = true
+		if at, ok := before[key]; ok && r.Status == check.Unknown {
+			now[key] = at
 		}
 	}
-	// And those not checked since the stored results were set aside. A file in a folder that is away stays,
-	// as does a name that is not UTF-8, which cannot be looked for as it is kept here.
+	// And those not checked since the stored results were set aside. A file in a folder that is away stays.
 	for p, at := range before {
-		if _, known := s.records[p]; !known && (s.gone == nil || strings.ContainsRune(p, utf8.RuneError) || !s.gone(p)) {
+		if !known[p] && (s.keyGone == nil || !s.keyGone(p)) {
 			now[p] = at
 		}
 	}
