@@ -138,13 +138,17 @@ func short(reasons []string) string {
 }
 
 // publish shows the results on the Home widget and alerts once about each newly damaged file.
+// While results cannot be saved the alert is held back.
 // The caller holds s.mu or is the only goroutine. It returns true when HolyArrs was not ready for the widget.
 func (s *scanner) publish(ctx context.Context) (retry bool) {
 	if s.host.target == "" || ctx.Err() != nil {
 		return false
 	}
 	bad, retry := s.widget(ctx)
-	s.alert(ctx, bad)
+	s.held = s.saveErr != nil
+	if !s.held {
+		s.alert(ctx, bad)
+	}
 	return retry
 }
 
