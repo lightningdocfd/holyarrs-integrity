@@ -78,7 +78,9 @@ type scanner struct {
 	held map[string]int64
 	// whether the last scan would forget a path, for stored results that are read after it
 	gone    func(path string) bool
-	sending sync.WaitGroup // an alert on its way while the scan carries on
+	keyGone func(key string) bool  // that for an alert list key with no file in found
+	found   map[string]fs.FileInfo // the files of the last scan
+	sending sync.WaitGroup         // an alert on its way while the scan carries on
 }
 
 // parseHours reads "all" or "start-end" in 24-hour time.
@@ -258,10 +260,9 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	defer s.sending.Wait()
 	// Forget deleted files and unapproved folders; a dropped mount must not erase what is known.
 	s.recMu.Lock()
-	s.gone = func(p string) bool {
-		_, ok := files[p]
-		return !ok && !under(p, partial) && (located || under(p, complete))
-	}
+	s.found = files
+	s.gone = forgets(files, complete, partial, located)
+	s.keyGone = forgets(nil, alertKeys(complete), alertKeys(partial), located)
 	maps.DeleteFunc(s.records, func(p string, _ record) bool { return s.gone(p) })
 	s.recMu.Unlock()
 	// Without a place to save, files are still checked and kept in memory.
