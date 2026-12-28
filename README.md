@@ -63,7 +63,7 @@ If the plugin cannot save its results, for example on a full disk, it keeps chec
 
 If the stored results (`results.jsonl`) cannot be read, for example because of its owner, its mode or a bad sector, alerts wait too. After 6 failed tries at least 10 minutes apart, about an hour, the plugin renames the file to `results.unreadable.jsonl` (with a number if that name is taken), starts a new one and says so on the widget until it restarts. The old file is not deleted. If it cannot be renamed either, alerts keep waiting and the widget says so. A restart starts the count again.
 
-While the data folder is missing, nothing is saved and no try is counted. If another folder appears in its place while the plugin runs, such as a disk mounted over an empty mount point, the stored results there are read before anything is saved over them.
+While the data folder is missing, nothing is saved, no try is counted and the widget says so. If a disk is mounted over an empty mount point while the plugin runs, the stored results on it are read before anything is saved over them. A restart on an empty mount point looks like a first run until then.
 
 ## Checking downloads before import
 

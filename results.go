@@ -80,10 +80,9 @@ func (s *scanner) load() error {
 	}
 }
 
-// reload reads the stored results if that has not worked yet. What was checked since is newer and stays.
+// reload reads the stored results if that has not worked yet. Of two checks of a file the later one stays.
 // A file that stays unreadable is renamed, so that alerts do not wait for ever.
-// Results are read again when the folder is not the one they came from, as when a disk is mounted over the
-// empty folder seen until then.
+// They are read again when the folder is not the one they came from, as when a disk is mounted over an empty one.
 func (s *scanner) reload() error {
 	if !s.unloaded {
 		if s.folder == nil {
@@ -93,7 +92,7 @@ func (s *scanner) reload() error {
 		if err != nil || os.SameFile(dir, s.folder) {
 			return err
 		}
-		s.unloaded, s.readFails = true, 0
+		s.unloaded = true
 	}
 	s.recMu.Lock()
 	since := s.records
@@ -102,14 +101,23 @@ func (s *scanner) reload() error {
 		if s.gone != nil {
 			maps.DeleteFunc(s.records, func(p string, _ record) bool { return s.gone(p) })
 		}
-		maps.Copy(s.records, since)
-		s.unloaded, s.stuck = false, false
+		for p, r := range since { // another folder may hold a newer check than one read before
+			if stored, ok := s.records[p]; !ok || !stored.Checked.After(r.Checked) {
+				s.records[p] = r
+			}
+		}
+		s.unloaded, s.stuck, s.readFails = false, false, 0
 	}
 	s.recMu.Unlock()
-	if errors.Is(err, errNoFolder) {
-		return err // not a try at the file, which must not be renamed for a folder that is away
-	}
 	if err != nil {
+		// A folder that is away or changing is not a try at the file, which must not be renamed for it.
+		dir, dirErr := s.dataFolder()
+		if dirErr != nil || errors.Is(err, errNoFolder) {
+			return errors.Join(err, dirErr)
+		}
+		if s.folder == nil || !os.SameFile(dir, s.folder) { // tries at another folder's file do not count
+			s.folder, s.readFails, s.readFailed = dir, 0, time.Time{}
+		}
 		if time.Since(s.readFailed) >= s.retry {
 			s.readFails, s.readFailed = s.readFails+1, time.Now()
 		}

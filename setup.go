@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -94,6 +95,8 @@ func (s *scanner) setNotes() {
 		notes = append(notes, "Stored results could not be read. The old file is kept as "+s.setAside+" in the plugin's data folder, and a new one was started.")
 	}
 	switch {
+	case errors.Is(s.resultsErr, errNoFolder):
+		notes = append(notes, "Results are not saved and alerts wait: the plugin's data folder cannot be reached. Check the disk with HolyArrs' config folder.")
 	case s.unloaded && s.stuck:
 		notes = append(notes, "Stored results cannot be read or renamed, so alerts wait: check that the plugin's data folder can be written and its disk is not full or read-only.")
 	case s.unloaded && s.saveErr != nil:
