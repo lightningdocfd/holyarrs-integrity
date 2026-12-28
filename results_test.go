@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+
+	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
 
 // scannedTwice leaves two damaged files, scanned, alerted and saved.
@@ -118,11 +120,13 @@ func TestFreshStartDoesNotRepeatAlerts(t *testing.T) {
 	b := filepath.Join(media, "b.mkv")
 	later := s.records[b]
 	delete(s.records, b)
-	s.publish(ctx)
+	c := filepath.Join(media, "c.mkv")
+	s.records[c] = record{Result: check.Result{Path: c, Status: check.Bad}}
+	s.publish(ctx) // a new file, so the alert list is written again
 	s.records[b] = later
 	s.publish(ctx)
-	if _, alerts := host.sent(); len(alerts) != 1 {
-		t.Errorf("%d alerts, want 1: %q", len(alerts), alerts)
+	if _, alerts := host.sent(); len(alerts) != 2 {
+		t.Errorf("%d alerts, want 2: %q", len(alerts), alerts)
 	}
 }
 
