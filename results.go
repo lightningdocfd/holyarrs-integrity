@@ -79,6 +79,7 @@ func (s *scanner) reload() error {
 		maps.Copy(records, s.records) // as they are now, not as they were before the read
 		s.records, s.unloaded = records, false
 		s.recMu.Unlock()
+		s.setNotes()
 	}
 	if err != nil {
 		if time.Since(s.readFailed) >= s.retry {

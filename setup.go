@@ -98,6 +98,8 @@ func (s *scanner) setNotes() {
 		notes = append(notes, "Stored results cannot be read or renamed, so alerts wait: check that the plugin's data folder can be written and its disk is not full or read-only.")
 	case s.unloaded && s.saveErr != nil:
 		notes = append(notes, "Stored results cannot be read, so alerts wait: check who may read results.jsonl. After about an hour it is renamed and kept.")
+	case s.unloaded && s.saveErr == nil:
+		notes = append(notes, "Stored results are not read yet, so this list may be incomplete.")
 	case s.saveErr != nil:
 		notes = append(notes, "Results cannot be saved: check that the disk with HolyArrs' config folder is not full or read-only.")
 	}

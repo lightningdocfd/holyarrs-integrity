@@ -133,6 +133,7 @@ func newScanner(getenv func(string) string) (*scanner, error) {
 	if err := s.load(); err != nil { // the file may be readable later, so it is left as it is
 		s.unloaded = true
 		log.Printf("earlier results unreadable: %v", err)
+		s.setNotes() // the page must not pass for complete while the next read is slow
 	}
 	return s, nil
 }

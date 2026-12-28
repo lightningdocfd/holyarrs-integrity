@@ -223,6 +223,7 @@ func TestHungReadDoesNotBlockThePage(t *testing.T) {
 	restore := failReads(t, "")
 	s := testScanner(t, map[string]string{}, map[string]string{"movies": t.TempDir()})
 	restore()
+	s.records["/known"] = record{Result: check.Result{Path: "/known", Status: check.Bad}, ModTime: 3, Rules: rulesVersion}
 
 	line := func(p string) string { return `{"path":"` + p + `","mtime":1}` + "\n" }
 	hung, release := make(chan struct{}, 2), make(chan struct{})
@@ -237,34 +238,54 @@ func TestHungReadDoesNotBlockThePage(t *testing.T) {
 	done := make(chan error, 2)
 	free := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(free)
-	go func() { done <- s.reload() }()
+	reload := func() { // as saveAll does, with s.mu held
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		done <- s.reload()
+	}
+	go reload()
 	<-hung
 
-	page := make(chan string, 1)
-	go func() { page <- string(s.pageFile("index.html").Body) }()
-	select {
-	case body := <-page:
-		if body == "" {
-			t.Error("no page during the read")
+	const unread = "not read yet"
+	page := func() string {
+		body := make(chan string, 1)
+		go func() { body <- string(s.pageFile("index.html").Body) }()
+		select {
+		case b := <-body:
+			return b
+		case <-time.After(2 * time.Second):
+			t.Fatal("the page is blocked by the read")
+			return ""
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the page is blocked by the read")
 	}
-	s.recMu.Lock()
-	half := len(s.records)
+	if b := page(); !strings.Contains(b, "/known") || !strings.Contains(b, unread) || strings.Contains(b, "/stored") {
+		t.Errorf("page during the read: %s", b)
+	}
+	if !s.recMu.TryLock() {
+		t.Fatal("the read holds the records' lock")
+	}
 	s.records["/judged"] = record{ModTime: 2}
 	s.recMu.Unlock()
-	if half != 0 {
-		t.Errorf("%d records taken from a half-read file", half)
-	}
 
-	go func() { done <- s.reload() }()
+	go func() { done <- s.reload() }() // without s.mu, so only reload's own lock holds it back
 	select {
 	case <-hung:
 		t.Error("a second reload read beside the first")
 	case <-time.After(100 * time.Millisecond): // time for it to get as far as it can
 	}
+
+	s.recMu.RLock() // the page is reading, so the merge must wait
 	free()
+	select {
+	case err := <-done:
+		done <- err
+		t.Error("merged while the page was reading")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, early := s.records["/stored"]; early {
+		t.Error("the records changed under the page's lock")
+	}
+	s.recMu.RUnlock()
 	for range 2 {
 		if err := <-done; err != nil {
 			t.Fatal(err)
@@ -274,7 +295,10 @@ func TestHungReadDoesNotBlockThePage(t *testing.T) {
 	for p, r := range s.records {
 		got[p] = r.ModTime
 	}
-	if want := map[string]int64{"/stored": 1, "/judged": 2}; !maps.Equal(got, want) || s.unloaded || opened.Load() != 1 {
+	if want := map[string]int64{"/stored": 1, "/judged": 2, "/known": 3}; !maps.Equal(got, want) || s.unloaded || opened.Load() != 1 {
 		t.Errorf("records %v, want %v; unloaded %v; %d reads", got, want, s.unloaded, opened.Load())
+	}
+	if strings.Contains(page(), unread) {
+		t.Error("the page still says the results are not read")
 	}
 }
