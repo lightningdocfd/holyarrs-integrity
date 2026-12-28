@@ -7,7 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/gravity-zero/mkvgo/mkv"
 )
 
 // testMKV is 100 one-second clusters under a header declaring 100 s.
@@ -79,9 +83,131 @@ func TestMKVPanicReleasesLoadingLock(t *testing.T) {
 	if r.Status != Unknown || !strings.Contains(strings.Join(r.Notes, "; "), "injected") {
 		t.Fatalf("the panic was not recovered: %+v", r)
 	}
-	if !loading.TryLock() {
-		loading.Unlock() // so later tests fail cleanly and do not hang
-		t.Fatal("the loading lock is still held after a panic")
+	if len(loading) != 0 {
+		<-loading // so later tests fail cleanly and do not hang
+		t.Fatal("the loading turn is still held after a panic")
 	}
-	loading.Unlock()
+}
+
+// within fails the test when ch gives nothing in time.
+func within[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatal(what)
+		panic("unreachable")
+	}
+}
+
+// startLoad asks for a turn to run a load that lasts until release is called. started is closed once it
+// has its turn.
+func startLoad(t *testing.T) (started <-chan struct{}, release func()) {
+	t.Helper()
+	in, out, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		_, err := loadIndex(context.Background(), func() (*mkv.Container, error) {
+			close(in)
+			<-out // as a read from a dead mount
+			return nil, nil
+		})
+		done <- err
+	}()
+	release = sync.OnceFunc(func() {
+		close(out)
+		within(t, done, "the load did not end")
+	})
+	t.Cleanup(release)
+	return in, release
+}
+
+// checkTestMKV checks a good file in the background.
+func checkTestMKV(ctx context.Context, t *testing.T) <-chan Result {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "a.mkv")
+	if err := os.WriteFile(p, testMKV(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan Result, 1)
+	go func() { done <- File(ctx, p) }()
+	return done
+}
+
+func setStallAfter(t *testing.T, d time.Duration) {
+	old := stallAfter
+	stallAfter = d
+	t.Cleanup(func() { stallAfter = old })
+}
+
+func noTurnsTaken(t *testing.T) {
+	t.Helper()
+	if len(loading) != 0 || len(stuck) != 0 {
+		t.Errorf("%d turns and %d stuck loads left", len(loading), len(stuck))
+	}
+}
+
+func TestMKVWaitForTurnIsCancellable(t *testing.T) {
+	setStallAfter(t, time.Hour)
+	started, release := startLoad(t)
+	within(t, started, "no turn")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := checkTestMKV(ctx, t)
+	select {
+	case r := <-done:
+		t.Fatalf("did not wait for its turn: %+v", r)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	r := within(t, done, "still waiting after cancellation")
+	if r.Status != Unknown || !strings.Contains(strings.Join(r.Notes, "; "), "context canceled") {
+		t.Errorf("%+v", r)
+	}
+	release()
+	noTurnsTaken(t)
+}
+
+func TestMKVHungLoadGivesUpItsTurn(t *testing.T) {
+	setStallAfter(t, 20*time.Millisecond)
+	started, release := startLoad(t)
+	within(t, started, "no turn")
+	if r := within(t, checkTestMKV(context.Background(), t), "blocked behind a hung load"); r.Status != OK {
+		t.Errorf("%+v", r)
+	}
+	release()
+	noTurnsTaken(t)
+}
+
+func TestMKVStuckLoadsAreLimited(t *testing.T) {
+	setStallAfter(t, 20*time.Millisecond)
+	var releases []func()
+	for range maxStuck + 1 {
+		started, release := startLoad(t)
+		within(t, started, "no turn")
+		releases = append(releases, release)
+	}
+	done := checkTestMKV(context.Background(), t)
+	select {
+	case r := <-done:
+		t.Fatalf("more than %d stuck loads gave up their turn: %+v", maxStuck, r)
+	case <-time.After(300 * time.Millisecond):
+	}
+	releases[0]() // its place among the stuck goes to the other stalled load
+	if r := within(t, done, "blocked after a stuck load returned"); r.Status != OK {
+		t.Errorf("%+v", r)
+	}
+	for _, release := range releases {
+		release()
+	}
+	noTurnsTaken(t)
+}
+
+func TestMKVLaterStalledLoadReturns(t *testing.T) {
+	setStallAfter(t, 20*time.Millisecond)
+	first, _ := startLoad(t)
+	within(t, first, "no turn")
+	second, release := startLoad(t)
+	within(t, second, "no turn")
+	time.Sleep(100 * time.Millisecond) // it stalls too, with no room among the stuck
+	release()                          // must return while the first is still hung
 }
