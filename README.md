@@ -61,7 +61,7 @@ Videos that are links (symlinks) are skipped, because a plugin can only read the
 
 If the plugin cannot save its results, for example on a full disk, it keeps checking, says so on the widget and tries to save again every 10 minutes. Alerts wait until it can.
 
-If the stored results (`results.jsonl`) cannot be read, for example because of its owner, its mode or a bad sector, alerts wait too. After 6 failed tries at least 10 minutes apart, about an hour, the plugin renames the file to `results.unreadable.jsonl` (with a number if that name is taken), starts a new one and says so on the widget until it restarts. Nothing is deleted. A restart starts the count again.
+If the stored results (`results.jsonl`) cannot be read, for example because of its owner, its mode or a bad sector, alerts wait too. After 6 failed tries at least 10 minutes apart, about an hour, the plugin renames the file to `results.unreadable.jsonl` (with a number if that name is taken), starts a new one and says so on the widget until it restarts. The old file is not deleted. If it cannot be renamed either, alerts keep waiting and the widget says so. A restart starts the count again.
 
 ## Checking downloads before import
 

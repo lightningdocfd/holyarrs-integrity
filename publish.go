@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
@@ -263,11 +264,11 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 			now[alertKey(p)] = at
 		}
 	}
-	for p, at := range before { // and those not checked yet, as after the stored results were set aside
-		if _, known := s.records[p]; !known {
-			if info, err := os.Stat(p); err == nil && info.ModTime().UnixNano() == at {
-				now[p] = at
-			}
+	// And those not checked since the stored results were set aside. A file in a folder that is away stays,
+	// as does a name that is not UTF-8, which cannot be looked for as it is kept here.
+	for p, at := range before {
+		if _, known := s.records[p]; !known && (s.gone == nil || strings.ContainsRune(p, utf8.RuneError) || !s.gone(p)) {
+			now[p] = at
 		}
 	}
 	var fresh []string

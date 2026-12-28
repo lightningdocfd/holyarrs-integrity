@@ -54,6 +54,7 @@ type scanner struct {
 	readFails      int       // reads of them that failed, each at least retry after the one before
 	readFailed     time.Time // when the last of those was
 	setAside       string    // the name the unreadable results file was given, if it was
+	stuck          bool      // it was to be set aside and could not be renamed
 	tried          time.Time // when saving was last tried
 	retry          time.Duration
 	out            *os.File // the results file, a line for each finished check
@@ -347,7 +348,7 @@ func (s *scanner) save() error {
 // three below are for the caller that holds s.mu or is the only goroutine.
 func (s *scanner) saveAll(ctx context.Context) {
 	s.out.Close() // harmless when none is open
-	unread := s.unloaded
+	unread, stuck := s.unloaded, s.stuck
 	err := s.reload()
 	if err == nil {
 		err = s.save()
@@ -357,7 +358,7 @@ func (s *scanner) saveAll(ctx context.Context) {
 	s.out, openErr = os.OpenFile(filepath.Join(s.data, resultsName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	s.resultsErr = errors.Join(err, openErr)
 	s.saved(ctx, errors.Join(s.resultsErr, s.writeReport()))
-	if unread && !s.unloaded && s.saveErr != nil { // saving still fails, but no longer for the reason shown
+	if (unread != s.unloaded || stuck != s.stuck) && s.saveErr != nil { // still failing, but not as shown
 		s.setNotes()
 		s.widget(ctx)
 	}

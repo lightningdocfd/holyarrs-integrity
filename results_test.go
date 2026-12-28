@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
@@ -58,8 +61,13 @@ func TestResultsThatStayUnreadableAreSetAside(t *testing.T) {
 	failReads(t, "")
 	ctx := context.Background()
 	s := env()
-	for range 3 * readTries { // tries close together count as one
+	for range 20 { // tries close together count as one
 		s.saveAll(ctx)
+	}
+	s.readFailed = time.Now().Add(-s.retry * 3 / 4) // nor does one a little early
+	s.saveAll(ctx)
+	if s.readFails != 1 {
+		t.Fatalf("%d tries counted, want 1", s.readFails)
 	}
 	if got, _ := os.ReadFile(results); string(got) != string(stored) || s.setAside != "" {
 		t.Fatalf("set aside too early: %q %q", s.setAside, got)
@@ -68,11 +76,11 @@ func TestResultsThatStayUnreadableAreSetAside(t *testing.T) {
 		t.Errorf("widget while unreadable: %s", host.lastWidget())
 	}
 	s.retry = 0
-	for range readTries - 2 {
+	for range 4 {
 		s.saveAll(ctx)
 	}
 	if s.setAside != "" {
-		t.Fatalf("set aside after %d tries", readTries-1)
+		t.Fatal("set aside after five tries")
 	}
 	if _, err := s.pass(ctx); err != nil {
 		t.Fatal(err)
@@ -112,21 +120,63 @@ func TestSetAsideThenUnsavable(t *testing.T) {
 	}
 }
 
-// A file reported before is not reported again because it has not been checked since the fresh start.
-func TestFreshStartDoesNotRepeatAlerts(t *testing.T) {
-	media, _, host, env := scannedTwice(t)
+// A rename that is refused leaves the stored results alone and the alert held, and the widget says why.
+func TestResultsThatCannotBeRenamed(t *testing.T) {
+	_, data, host, env := scannedTwice(t)
+	results := filepath.Join(data, resultsName)
+	stored, err := os.ReadFile(results)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(data, alertedName)); err != nil {
+		t.Fatal(err)
+	}
+	failReads(t, "")
+	rename := renameResults
+	t.Cleanup(func() { renameResults = rename })
+	renameResults = func(string, string) error { return os.ErrPermission }
 	ctx := context.Background()
 	s := env()
-	b := filepath.Join(media, "b.mkv")
-	later := s.records[b]
-	delete(s.records, b)
-	c := filepath.Join(media, "c.mkv")
-	s.records[c] = record{Result: check.Result{Path: c, Status: check.Bad}}
-	s.publish(ctx) // a new file, so the alert list is written again
-	s.records[b] = later
-	s.publish(ctx)
-	if _, alerts := host.sent(); len(alerts) != 2 {
-		t.Errorf("%d alerts, want 2: %q", len(alerts), alerts)
+	s.retry = 0
+	for range 8 {
+		s.saveAll(ctx)
+		s.publish(ctx)
+	}
+	if got, _ := os.ReadFile(results); !strings.HasPrefix(string(got), string(stored)) {
+		t.Errorf("stored results lost: %q", got)
+	}
+	if _, alerts := host.sent(); len(alerts) != 1 {
+		t.Errorf("alerted: %q", alerts)
+	}
+	if w := host.lastWidget(); !strings.Contains(w, "cannot be read or renamed") {
+		t.Errorf("widget: %s", w)
+	}
+}
+
+// A file reported before is not reported again while it has not been checked since a fresh start, not even
+// when its folder is away or its name is not UTF-8. One deleted from a folder that was read is forgotten.
+func TestFreshStartDoesNotRepeatAlerts(t *testing.T) {
+	host := newRecorder(t)
+	data := t.TempDir()
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": t.TempDir()})
+	seen := map[string]int64{"/away/a.mkv": 1, "/read/\uFFFD.mkv": 2, "/read/deleted.mkv": 3}
+	if err := saveAlerted(filepath.Join(data, alertedName), seen); err != nil {
+		t.Fatal(err)
+	}
+	s.gone = func(p string) bool { return strings.HasPrefix(p, "/read/") }
+	s.records["/read/new.mkv"] = record{Result: check.Result{Path: "/read/new.mkv", Status: check.Bad}}
+	s.publish(context.Background()) // a new file, so the alert list is written again
+	b, err := os.ReadFile(filepath.Join(data, alertedName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{"/away/a.mkv": 1, "/read/\uFFFD.mkv": 2, "/read/new.mkv": 0}
+	if !maps.Equal(got, want) {
+		t.Errorf("alert list %v, want %v", got, want)
 	}
 }
 

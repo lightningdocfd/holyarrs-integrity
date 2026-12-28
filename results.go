@@ -21,6 +21,9 @@ const readTries = 6
 // openResults is a variable so that a test can make a read fail partway.
 var openResults = func(path string) (io.ReadCloser, error) { return os.Open(path) }
 
+// renameResults is a variable so that a test can have the rename refused, even for root.
+var renameResults = os.Rename
+
 // load takes the stored results, all of them or none: lines read before a failure may be older
 // than ones further on.
 func (s *scanner) load() error {
@@ -75,7 +78,7 @@ func (s *scanner) reload() error {
 			return err
 		}
 		name, renameErr := s.moveResultsAside()
-		if renameErr != nil {
+		if s.stuck = renameErr != nil; s.stuck {
 			return errors.Join(err, renameErr)
 		}
 		log.Printf("results unreadable %d times, kept as %s and started anew: %v", s.readFails, name, err)
@@ -98,5 +101,5 @@ func (s *scanner) moveResultsAside() (string, error) {
 		}
 		name = fmt.Sprintf("results.unreadable-%d.jsonl", n)
 	}
-	return name, os.Rename(filepath.Join(s.data, resultsName), filepath.Join(s.data, name))
+	return name, renameResults(filepath.Join(s.data, resultsName), filepath.Join(s.data, name))
 }
