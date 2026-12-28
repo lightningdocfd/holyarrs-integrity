@@ -164,8 +164,8 @@ func TestFreshStartDoesNotRepeatAlerts(t *testing.T) {
 	if err := saveAlerted(filepath.Join(data, alertedName), seen); err != nil {
 		t.Fatal(err)
 	}
-	found := map[string]fs.FileInfo{"/read/\xff.mkv": nil}
-	s.keyGone = forgets(byAlertKey(found), []string{"/read"}, []string{"/away"}, true)
+	s.found = map[string]fs.FileInfo{"/read/\xff.mkv": nil}
+	s.keyGone = forgets(nil, []string{"/read"}, []string{"/away"}, true)
 	s.records["/read/new.mkv"] = record{Result: check.Result{Path: "/read/new.mkv", Status: check.Bad}}
 	s.publish(context.Background()) // a new file, so the alert list is written again
 	b, err := os.ReadFile(filepath.Join(data, alertedName))
@@ -200,10 +200,13 @@ func TestAlertListForgetsDeletedNonUTF8Names(t *testing.T) {
 	data, host, shows := t.TempDir(), newRecorder(t), t.TempDir()
 	film := filepath.Join(media, "am\xe9lie.h264")
 	// Each pass starts afresh, reading the alert list and the stored results as a restart does.
+	folders := map[string]string{"movies": link, "tv": shows}
+	start := func() *scanner {
+		return testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, folders)
+	}
 	pass := func(alerts int, when string) {
 		t.Helper()
-		s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url},
-			map[string]string{"movies": link, "tv": shows})
+		s := start()
 		if _, err := s.pass(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -238,19 +241,74 @@ func TestAlertListForgetsDeletedNonUTF8Names(t *testing.T) {
 	pass(3, "being written")
 	put("not a video", stamp)
 	pass(3, "as before")
+	// With the stored results lost, only the alert list still knows the file.
+	lose := func() {
+		t.Helper()
+		if err := os.Remove(filepath.Join(data, resultsName)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lose()
+	s := start()
+	s.records[filepath.Join(shows, "new.mkv")] = badRecord(filepath.Join(shows, "new.mkv"))
+	s.publish(context.Background())            // before any scan, so nothing can be called gone
+	pass(4, "announced before the first scan") // new.mkv
+	lose()
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	another("link.mkv")
+	pass(5, "link missing")
+	if err := os.Symlink(media, link); err != nil {
+		t.Fatal(err)
+	}
+	pass(5, "link back")
+
+	lose()
+	folders["gone"] = filepath.Join(base, "nowhere") // a folder that cannot be located speaks for no other
 	if err := os.Remove(film); err != nil {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(media, "stays.h264"), goodStream) // so the folder is not taken to be away
 	another("c.mkv")
-	pass(4, "deleted")
+	pass(6, "deleted")
+	delete(folders, "gone")
 	put("not a video", stamp)
-	pass(5, "the same copy is back")
+	pass(7, "the same copy is back")
 	put(goodStream, stamp.Add(time.Minute))
 	another("d.mkv")
-	pass(6, "replaced by a good copy")
+	pass(8, "replaced by a good copy")
 	put("not a video", stamp)
-	pass(7, "the damaged copy is back over the good one")
+	pass(9, "the damaged copy is back over the good one")
+
+	lose()
+	delete(folders, "tv")
+	write(t, filepath.Join(media, "e.mkv"), "not a video")
+	pass(10, "folder no longer approved")
+	folders["tv"] = shows
+	pass(11, "approved again")
+}
+
+// Names that differ only in bytes that are not UTF-8 share a place in the alert list, which must last
+// until each of the files has been judged.
+func TestAlertListKeepsSharedNameUntilAllAreChecked(t *testing.T) {
+	host := newRecorder(t)
+	data := t.TempDir()
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": t.TempDir()})
+	healthy, waiting := "/m/\xe8.mkv", "/m/\xe9.mkv"
+	if err := saveAlerted(filepath.Join(data, alertedName), map[string]int64{alertKey(waiting): 1}); err != nil {
+		t.Fatal(err)
+	}
+	s.found = map[string]fs.FileInfo{healthy: nil, waiting: nil}
+	s.keyGone = func(string) bool { return false }
+	s.records[healthy] = record{Result: check.Result{Path: healthy, Status: check.OK}}
+	s.records["/m/new.mkv"] = badRecord("/m/new.mkv")
+	s.publish(context.Background())
+	s.records[waiting] = badRecord(waiting)
+	s.publish(context.Background())
+	if _, alerts := host.sent(); len(alerts) != 1 {
+		t.Errorf("%d alerts, want 1: %q", len(alerts), alerts)
+	}
 }
 
 // Lines read before a failure may be older than the stored ones, so they must not replace them.

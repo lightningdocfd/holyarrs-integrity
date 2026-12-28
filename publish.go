@@ -255,14 +255,6 @@ func alertKeys(paths []string) (keys []string) {
 	return keys
 }
 
-func byAlertKey(files map[string]fs.FileInfo) map[string]fs.FileInfo {
-	keyed := map[string]fs.FileInfo{}
-	for p, info := range files {
-		keyed[alertKey(p)] = info
-	}
-	return keyed
-}
-
 // alert sends one message about the newly damaged files.
 func (s *scanner) alert(ctx context.Context, bad []record) {
 	if send := s.prepareAlert(ctx, bad, nil); send != nil {
@@ -290,9 +282,15 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 			now[key] = at
 		}
 	}
+	unchecked := map[string]bool{} // a healthy file must not speak for another that shares its key
+	for p := range s.found {
+		if _, ok := s.records[p]; !ok {
+			unchecked[alertKey(p)] = true
+		}
+	}
 	// And those not checked since the stored results were set aside. A file in a folder that is away stays.
 	for p, at := range before {
-		if !known[p] && (s.keyGone == nil || !s.keyGone(p)) {
+		if unchecked[p] || !known[p] && (s.keyGone == nil || !s.keyGone(p)) {
 			now[p] = at
 		}
 	}
