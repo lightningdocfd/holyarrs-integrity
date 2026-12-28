@@ -65,3 +65,23 @@ func TestMKVDamageMessages(t *testing.T) {
 		t.Errorf("cut-off file: %s", got)
 	}
 }
+
+type panicContext struct{ context.Context }
+
+func (panicContext) Err() error { panic("injected") }
+
+func TestMKVPanicReleasesLoadingLock(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a.mkv")
+	if err := os.WriteFile(p, testMKV(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := File(panicContext{context.Background()}, p)
+	if r.Status != Unknown || !strings.Contains(strings.Join(r.Notes, "; "), "injected") {
+		t.Fatalf("the panic was not recovered: %+v", r)
+	}
+	if !loading.TryLock() {
+		loading.Unlock() // so later tests fail cleanly and do not hang
+		t.Fatal("the loading lock is still held after a panic")
+	}
+	loading.Unlock()
+}

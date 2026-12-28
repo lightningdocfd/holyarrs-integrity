@@ -86,9 +86,11 @@ func (w *walkReader) Seek(offset int64, whence int) (int64, error) { return w.f.
 
 func checkMKV(ctx context.Context, f *os.File, r *Result) {
 	in := &indexReader{f: f, left: indexLimit}
-	loading.Lock()
-	c, err := reader.Read(ctx, in, f.Name(), reader.WithoutAttachmentData())
-	loading.Unlock()
+	c, err := func() (*mkv.Container, error) {
+		loading.Lock()
+		defer loading.Unlock() // File recovers a panic, which must not leave the lock held
+		return reader.Read(ctx, in, f.Name(), reader.WithoutAttachmentData())
+	}()
 	if in.left <= 0 && (err != nil || len(c.Tracks) == 0) || err == nil && len(c.Tracks) > maxTracks {
 		r.unknown("%v", errIndexTooLarge)
 		return
