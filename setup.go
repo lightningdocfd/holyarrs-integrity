@@ -90,7 +90,13 @@ func (s *scanner) setNotes() {
 	if s.filmsElsewhere {
 		notes = append(notes, "Films cannot be replaced: for movies, approve the folder HolyArrs uses as its movie library.")
 	}
-	if s.saveErr != nil {
+	if s.setAside != "" {
+		notes = append(notes, "Stored results could not be read. The old file is kept as "+s.setAside+" in the plugin's data folder, and a new one was started.")
+	}
+	switch {
+	case s.unloaded && s.saveErr != nil:
+		notes = append(notes, "Stored results cannot be read, so alerts wait: check who may read results.jsonl. After about an hour it is renamed and kept.")
+	case s.saveErr != nil:
 		notes = append(notes, "Results cannot be saved: check that the disk with HolyArrs' config folder is not full or read-only.")
 	}
 	if s.checkDownloads && s.downloads == "" {

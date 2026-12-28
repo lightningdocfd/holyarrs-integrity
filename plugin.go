@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log"
 	"maps"
@@ -53,6 +51,9 @@ type scanner struct {
 	saveErr        error     // why results or the report cannot be saved just now
 	resultsErr     error     // why the results file cannot; alerts wait for this one only
 	unloaded       bool      // the stored results could not be read, so they must not be overwritten
+	readFails      int       // reads of them that failed, each at least retry after the one before
+	readFailed     time.Time // when the last of those was
+	setAside       string    // the name the unreadable results file was given, if it was
 	tried          time.Time // when saving was last tried
 	retry          time.Duration
 	out            *os.File // the results file, a line for each finished check
@@ -132,49 +133,6 @@ func newScanner(getenv func(string) string) (*scanner, error) {
 		log.Printf("earlier results unreadable: %v", err)
 	}
 	return s, nil
-}
-
-func (s *scanner) load() error {
-	f, err := os.Open(filepath.Join(s.data, resultsName))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	in := bufio.NewReader(f) // takes a line of any length
-	for {
-		line, err := in.ReadBytes('\n')
-		var r record
-		if json.Unmarshal(line, &r) == nil && r.Path != "" { // a half-written last line is skipped
-			s.records[r.Path] = r
-		}
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-	}
-}
-
-// reload reads the stored results if that has not worked yet. What was checked since is newer and stays.
-func (s *scanner) reload() error {
-	if !s.unloaded {
-		return nil
-	}
-	s.recMu.Lock()
-	defer s.recMu.Unlock()
-	since := s.records
-	s.records = map[string]record{}
-	err := s.load()
-	if s.gone != nil {
-		maps.DeleteFunc(s.records, func(p string, _ record) bool { return s.gone(p) })
-	}
-	maps.Copy(s.records, since)
-	s.unloaded = err != nil
-	return err
 }
 
 // find lists the video files, the folders not read in full or found empty, and whether every folder was located.
@@ -389,6 +347,7 @@ func (s *scanner) save() error {
 // three below are for the caller that holds s.mu or is the only goroutine.
 func (s *scanner) saveAll(ctx context.Context) {
 	s.out.Close() // harmless when none is open
+	unread := s.unloaded
 	err := s.reload()
 	if err == nil {
 		err = s.save()
@@ -398,6 +357,10 @@ func (s *scanner) saveAll(ctx context.Context) {
 	s.out, openErr = os.OpenFile(filepath.Join(s.data, resultsName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	s.resultsErr = errors.Join(err, openErr)
 	s.saved(ctx, errors.Join(s.resultsErr, s.writeReport()))
+	if unread && !s.unloaded && s.saveErr != nil { // saving still fails, but no longer for the reason shown
+		s.setNotes()
+		s.widget(ctx)
+	}
 }
 
 // saveAgain tries once more when results could not be saved a while ago, and says whether it tried.

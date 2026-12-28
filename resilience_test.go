@@ -496,7 +496,11 @@ func hideResults(t *testing.T, data string) (restore func()) {
 
 // Stored results that cannot be read for a while are neither overwritten nor alerted past.
 func TestUnreadableResultsAreNotOverwritten(t *testing.T) {
-	media, data, host := t.TempDir(), t.TempDir(), newRecorder(t)
+	media, err := filepath.EvalSymlinks(t.TempDir()) // records are keyed by resolved paths
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, host := t.TempDir(), newRecorder(t)
 	write(t, filepath.Join(media, "a.mkv"), "not a video")
 	env := func() *scanner {
 		return testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": media})

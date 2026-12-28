@@ -263,6 +263,13 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 			now[alertKey(p)] = at
 		}
 	}
+	for p, at := range before { // and those not checked yet, as after the stored results were set aside
+		if _, known := s.records[p]; !known {
+			if info, err := os.Stat(p); err == nil && info.ModTime().UnixNano() == at {
+				now[p] = at
+			}
+		}
+	}
 	var fresh []string
 	for _, r := range bad {
 		key := alertKey(r.Path)
