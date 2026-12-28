@@ -7,7 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/gravity-zero/mkvgo/mkv"
 	"github.com/gravity-zero/mkvgo/mkv/reader"
@@ -32,6 +32,10 @@ const (
 	indexLimit = 1 << 20
 
 	maxTracks = 1000 // tracks one file may hold, and unknown ones its blocks may name
+
+	// maxStuck is how many stalled index loads may give up their turn. Each still holds its memory, so
+	// without a limit a row of crafted files on a dying disk could use it all up.
+	maxStuck = 1
 )
 
 // maxEmpty is the most empty frames walked. Nine bytes can claim 256 of them, so a small file could take hours.
@@ -42,7 +46,9 @@ var (
 	errIndexTooLarge = errors.New("index is too large to load")
 	errStrays        = errors.New("blocks name too many tracks that do not exist")
 
-	loading sync.Mutex // one index at a time, as a crafted one still takes much memory
+	loading    = make(chan struct{}, 1)        // one index at a time unless one stalls, as a crafted one takes much memory
+	stuck      = make(chan struct{}, maxStuck) // loads that gave up their turn and have not returned
+	stallAfter = time.Minute                   // an index is at most indexLimit bytes, so longer means a hung or very slow disk
 )
 
 // mediaFile is what checkMKV reads; tests stand in one that fails.
@@ -93,6 +99,38 @@ func (s *source) verdict(r *Result) {
 	r.Status, r.Reasons, r.Notes = Unknown, nil, notes[:min(len(notes), 8)]
 }
 
+// loadIndex runs load when it is its turn, and stops waiting for the turn when ctx ends. A blocked file
+// read cannot be interrupted, so a load that stalls gives its turn to the next one instead.
+func loadIndex(ctx context.Context, load func() (*mkv.Container, error)) (*mkv.Container, error) {
+	select {
+	case loading <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	done, released := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(released)
+		select {
+		case <-done:
+		case <-time.After(stallAfter):
+			select {
+			case stuck <- struct{}{}:
+				<-loading
+				<-done
+				<-stuck
+				return
+			case <-done:
+			}
+		}
+		<-loading
+	}()
+	defer func() { // deferred, as File recovers a panic, which must not keep the turn
+		close(done)
+		<-released
+	}()
+	return load()
+}
+
 // indexReader shows the MKV reader the end of the file once it has read indexLimit bytes. The reader
 // then returns what it has, and the walk over the blocks judges the rest.
 type indexReader struct {
@@ -138,11 +176,9 @@ func checkMKV(ctx context.Context, f mediaFile, r *Result) {
 	src := &source{f: f}
 	defer src.verdict(r)
 	in := &indexReader{f: src, left: indexLimit}
-	c, err := func() (*mkv.Container, error) {
-		loading.Lock()
-		defer loading.Unlock() // File recovers a panic, which must not leave the lock held
+	c, err := loadIndex(ctx, func() (*mkv.Container, error) {
 		return reader.Read(ctx, in, f.Name(), reader.WithoutAttachmentData())
-	}()
+	})
 	if in.left <= 0 && (err != nil || len(c.Tracks) == 0) || err == nil && len(c.Tracks) > maxTracks {
 		r.unknown("%v", errIndexTooLarge)
 		return
