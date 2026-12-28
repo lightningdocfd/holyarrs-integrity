@@ -207,6 +207,9 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		}
 		if len(blk.Data) == 0 {
 			if empty++; empty > maxEmpty {
+				for _, v := range videos {
+					v.tally.report(r)
+				}
 				r.unknown("too many empty blocks")
 				return
 			}
