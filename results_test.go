@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -196,5 +198,83 @@ func TestPartlyReadResultsDoNotCountAsNewer(t *testing.T) {
 	}
 	if got := s.records[a].ModTime; got != want {
 		t.Errorf("modification time %d, want the stored %d", got, want)
+	}
+}
+
+// hungRead gives its text, then answers nothing until release is closed.
+type hungRead struct {
+	text    io.Reader
+	hung    chan<- struct{}
+	release <-chan struct{}
+}
+
+func (h *hungRead) Read(p []byte) (int, error) {
+	if n, _ := h.text.Read(p); n > 0 {
+		return n, nil
+	}
+	h.hung <- struct{}{}
+	<-h.release
+	return 0, io.EOF
+}
+
+// A read that hangs keeps neither the page waiting nor a second reload running beside it, and what is
+// judged or deleted meanwhile is not undone by the stored results.
+func TestHungReadDoesNotBlockThePage(t *testing.T) {
+	restore := failReads(t, "")
+	s := testScanner(t, map[string]string{}, map[string]string{"movies": t.TempDir()})
+	restore()
+
+	line := func(p string) string { return `{"path":"` + p + `","mtime":1}` + "\n" }
+	hung, release := make(chan struct{}, 2), make(chan struct{})
+	var opened atomic.Int32
+	openResults = func(string) (io.ReadCloser, error) {
+		opened.Add(1)
+		text := strings.NewReader(line("/stored") + line("/judged") + line("/deleted"))
+		return io.NopCloser(&hungRead{text, hung, release}), nil
+	}
+	s.gone = func(p string) bool { return p == "/deleted" }
+
+	done := make(chan error, 2)
+	free := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(free)
+	go func() { done <- s.reload() }()
+	<-hung
+
+	page := make(chan string, 1)
+	go func() { page <- string(s.pageFile("index.html").Body) }()
+	select {
+	case body := <-page:
+		if body == "" {
+			t.Error("no page during the read")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the page is blocked by the read")
+	}
+	s.recMu.Lock()
+	half := len(s.records)
+	s.records["/judged"] = record{ModTime: 2}
+	s.recMu.Unlock()
+	if half != 0 {
+		t.Errorf("%d records taken from a half-read file", half)
+	}
+
+	go func() { done <- s.reload() }()
+	select {
+	case <-hung:
+		t.Error("a second reload read beside the first")
+	case <-time.After(100 * time.Millisecond): // time for it to get as far as it can
+	}
+	free()
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := map[string]int64{}
+	for p, r := range s.records {
+		got[p] = r.ModTime
+	}
+	if want := map[string]int64{"/stored": 1, "/judged": 2}; !maps.Equal(got, want) || s.unloaded || opened.Load() != 1 {
+		t.Errorf("records %v, want %v; unloaded %v; %d reads", got, want, s.unloaded, opened.Load())
 	}
 }

@@ -72,6 +72,7 @@ type scanner struct {
 
 	mu      sync.Mutex
 	recMu   sync.RWMutex // guards changes to records against the page's reads
+	loadMu  sync.Mutex   // one reload at a time
 	records map[string]record
 
 	// the damaged files, by modification time, of an alert kept back because of resultsErr; nil when none was
