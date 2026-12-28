@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // Status is a verdict; Unknown means the file could not be judged and must not be treated as bad.
@@ -64,8 +65,12 @@ func (r *Result) unknown(format string, a ...any) {
 // ioFailure reports whether err is the disk or mount failing rather than the file being wrong.
 func ioFailure(err error) bool {
 	var pe *fs.PathError
-	return errors.As(err, &pe) && pe.Op != "seek" || // a file that points outside itself fails a seek too
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	if errors.As(err, &pe) {
+		// A file that points outside itself fails a seek too: EINVAL, or on macOS EOVERFLOW
+		// when a relative offset passes the largest one.
+		return pe.Op != "seek" || !errors.Is(pe.Err, syscall.EINVAL) && !errors.Is(pe.Err, syscall.EOVERFLOW)
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // recovered turns a checker crash into a note and keeps a verdict already reached.

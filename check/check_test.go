@@ -3,8 +3,13 @@ package check
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -150,5 +155,36 @@ func TestValidVariants(t *testing.T) {
 	verdict(t, "zerorun.h264", cat(sps, make([]byte, 70000), sps), OK) // zeros before a start code are legal padding
 	if checkNALs([]byte{0, 0, 0, 9, 0x65, 0x88}, 4, h264Slice) == nil {
 		t.Error("overrunning NAL accepted")
+	}
+}
+
+// A seek also fails when the disk or mount does, which says nothing about the file.
+func TestFailedSeek(t *testing.T) {
+	for errno, want := range map[syscall.Errno]bool{
+		syscall.EIO: true, syscall.ENOTCONN: true, syscall.ESTALE: true,
+		syscall.EINVAL: false, syscall.EOVERFLOW: false,
+	} {
+		err := fmt.Errorf("segment: %w", &fs.PathError{Op: "seek", Path: "a.mkv", Err: errno})
+		if ioFailure(err) != want {
+			t.Errorf("%v: ioFailure is %v", errno, !want)
+		}
+	}
+	// Offsets too large to add stay damage, whatever this system calls them.
+	p := filepath.Join(t.TempDir(), "a")
+	if err := os.WriteFile(p, []byte("ab"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Seek(1, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	for _, whence := range []int{io.SeekCurrent, io.SeekEnd} {
+		if _, err := f.Seek(math.MaxInt64, whence); err == nil || ioFailure(err) {
+			t.Errorf("whence %d: %v", whence, err)
+		}
 	}
 }
