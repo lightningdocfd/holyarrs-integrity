@@ -32,9 +32,12 @@ const (
 	// could use up the plugin's memory.
 	indexLimit = 1 << 20
 
-	maxTracks = 1000    // tracks one file may hold, and unknown ones its blocks may name
-	maxEmpty  = 1 << 20 // empty blocks; seven bytes can claim 256 of them, which takes hours to walk
+	maxTracks = 1000 // tracks one file may hold, and unknown ones its blocks may name
 )
+
+// maxEmpty is the most empty frames walked. Nine bytes can claim 256 of them, so a small file could take hours.
+// This many take a second or two, and are three days of video at 30 frames a second. A test lowers it.
+var maxEmpty int64 = 1 << 23
 
 var (
 	errIndexTooLarge = errors.New("index is too large to load")
@@ -128,6 +131,9 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		check  func([]byte) error
 		prefix []byte
 		tally  tally
+
+		blankSeen bool // whether blank holds the result for an empty frame
+		blank     error
 	}
 	videos := map[uint64]*video{}
 	for _, t := range c.Tracks {
@@ -190,7 +196,7 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		if err != nil {
 			if ioFailure(err) || readerLimit(err, r.Size) || errors.Is(err, errStrays) {
 				for _, v := range videos {
-					v.tally.report(r)
+					v.tally.reportBroken(r) // the other findings depend on the frames not read
 				}
 				r.unknown("read: %v", err)
 				return
@@ -210,9 +216,10 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 		if len(blk.Data) == 0 {
 			if empty++; empty > maxEmpty {
 				for _, v := range videos {
-					v.tally.report(r)
+					v.tally.reportBroken(r)
 				}
-				r.unknown("too many empty blocks")
+				// Not unknown, which would pass a file with damage hidden behind the empty frames.
+				r.bad("over %d empty frames, so the rest of the file is not checked", maxEmpty)
 				return
 			}
 		}
@@ -226,12 +233,20 @@ func checkMKV(ctx context.Context, f *os.File, r *Result) {
 			continue
 		}
 		data := blk.Data
-		if len(v.prefix) > 0 {
+		if len(v.prefix) > 0 && (len(data) > 0 || !v.blankSeen) {
 			buf = append(append(buf[:0], v.prefix...), data...)
 			data = buf
 		}
 		before := v.tally.broken
-		if v.tally.frame(v.check, data); before == 0 && v.tally.broken == 1 {
+		if len(blk.Data) > 0 {
+			v.tally.frame(v.check, data)
+		} else { // all alike, and a long stripped header is slow to check millions of times
+			if !v.blankSeen {
+				v.blank, v.blankSeen = v.check(data), true
+			}
+			v.tally.count(v.blank, len(v.prefix))
+		}
+		if before == 0 && v.tally.broken == 1 {
 			r.note("first broken frame at %d s", blk.Timecode/1000)
 		}
 	}
