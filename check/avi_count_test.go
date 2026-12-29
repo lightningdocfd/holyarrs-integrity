@@ -38,3 +38,27 @@ func TestAVIGapGivesNoFrameCount(t *testing.T) {
 		}
 	}
 }
+
+// In a file cut short the frames really are gone, so the count stays.
+func TestAVICutShortKeepsFrameCount(t *testing.T) {
+	strh := make([]byte, 56)
+	copy(strh, "vids")
+	copy(strh[4:], "XVID")
+	binary.LittleEndian.PutUint32(strh[32:], 1000)
+	strf := make([]byte, 40)
+	copy(strf[16:], "XVID")
+	frame := chunk("00dc", cat([]byte{0, 0, 1, 0xB6}, make([]byte, 196)))
+	var fr [][]byte
+	for range 1000 {
+		fr = append(fr, frame)
+	}
+	data := chunk("RIFF", cat([]byte("AVI "), list("hdrl", list("strl", chunk("strh", strh), chunk("strf", strf))), list("movi", cat(fr...))))
+	p := filepath.Join(t.TempDir(), "cut.avi")
+	if err := os.WriteFile(p, data[:len(data)/2], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := File(context.Background(), p)
+	if got := strings.Join(r.Reasons, "; "); r.Status != Bad || !strings.Contains(got, "of 1000 declared video frames") {
+		t.Errorf("got %s %q", r.Status, got)
+	}
+}
