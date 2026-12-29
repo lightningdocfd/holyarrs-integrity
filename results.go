@@ -11,6 +11,8 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -95,6 +97,38 @@ func (s *scanner) read() (map[string]record, fs.FileInfo, error) {
 			return nil, nil, err
 		}
 	}
+}
+
+// save rewrites the results file with one line per known file.
+func (s *scanner) save() error {
+	var b strings.Builder
+	for _, p := range slices.Sorted(maps.Keys(s.records)) {
+		line, err := json.Marshal(s.records[p])
+		if err != nil {
+			return err
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	// The folder is held open from the check to the rename, so that one swapped meanwhile is not saved over.
+	root, err := os.OpenRoot(s.data)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errNoFolder, err)
+	}
+	defer root.Close()
+	if s.folder != nil {
+		dir, err := root.Stat(".")
+		if err != nil {
+			return fmt.Errorf("%w: %w", errNoFolder, err)
+		}
+		if !os.SameFile(dir, s.folder) {
+			return fmt.Errorf("%w: it changed since the results were read", errNoFolder)
+		}
+	}
+	if err := root.WriteFile(resultsName+".new", []byte(b.String()), 0o600); err != nil {
+		return err
+	}
+	return root.Rename(resultsName+".new", resultsName)
 }
 
 // reload reads the stored results if that has not worked yet. Of two checks of a file the later one stays.

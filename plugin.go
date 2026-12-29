@@ -334,20 +334,6 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	return checked, s.saveErr
 }
 
-// save rewrites the results file with one line per known file.
-func (s *scanner) save() error {
-	var b strings.Builder
-	for _, p := range slices.Sorted(maps.Keys(s.records)) {
-		line, err := json.Marshal(s.records[p])
-		if err != nil {
-			return err
-		}
-		b.Write(line)
-		b.WriteByte('\n')
-	}
-	return replaceFile(filepath.Join(s.data, resultsName), b.String())
-}
-
 // saveAll writes everything known, and starts the results file anew for the checks to come. It and the
 // three below are for the caller that holds s.mu or is the only goroutine.
 func (s *scanner) saveAll(ctx context.Context) {

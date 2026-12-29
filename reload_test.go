@@ -305,3 +305,34 @@ func TestTriesStartAnewAfterSetAside(t *testing.T) {
 		t.Errorf("set aside again after %d tries", s.readFails)
 	}
 }
+
+// A folder swapped after the results were last read is not saved over, however late the swap.
+func TestSaveKeepsToTheFolderRead(t *testing.T) {
+	for _, other := range []string{"another folder", "no folder", "a file"} {
+		t.Run(other, func(t *testing.T) {
+			media, data, _, env := scannedTwice(t)
+			s := env()
+			move(t, data, data+".read")
+			if other == "another folder" {
+				if err := os.Mkdir(data, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				write(t, filepath.Join(data, resultsName), "kept\n")
+			}
+			if other == "a file" {
+				write(t, data, "")
+				if err := s.reload(); !errors.Is(err, errNoFolder) {
+					t.Errorf("reload: %v", err)
+				}
+			}
+			s.records = map[string]record{}
+			if err := s.save(); !errors.Is(err, errNoFolder) {
+				t.Errorf("error %v", err)
+			}
+			if got, _ := os.ReadFile(filepath.Join(data, resultsName)); other == "another folder" && string(got) != "kept\n" {
+				t.Errorf("saved over: %q", got)
+			}
+			storedFiles(t, media, data+".read")
+		})
+	}
+}
