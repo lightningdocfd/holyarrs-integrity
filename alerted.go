@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // alertList is what has been alerted about, by alert key and modification time. It is kept in memory too, as
@@ -17,6 +18,8 @@ type alertList struct {
 	mu      sync.Mutex // a message on its way takes back what it noted if it is refused
 	known   map[string]int64
 	refused map[string]refusal // entries a list may still hold although their message was not taken
+	unsaved bool               // the list could not be rewritten after a message was not taken
+	tried   time.Time          // when that was last tried
 }
 
 type refusal struct {
@@ -61,7 +64,7 @@ func (s *scanner) noteAlerted(now map[string]int64) error {
 	if err := saveAlerted(filepath.Join(s.data, alertedName), now); err != nil {
 		return err
 	}
-	s.alerts.known = now
+	s.alerts.known, s.alerts.unsaved = now, false
 	return nil
 }
 
@@ -83,8 +86,28 @@ func (s *scanner) takeBack(sent, before map[string]int64, folder fs.FileInfo) {
 		s.alerts.refused[key] = refusal{at, folder}
 	}
 	s.alerts.known = known
-	known, _ = s.mergeAlerted()
+	s.alerts.unsaved = true
+	s.rewriteAlerted()
+}
+
+// rewriteAlerted writes the list without what was taken back. The caller holds alerts.mu.
+func (s *scanner) rewriteAlerted() {
+	known, _ := s.mergeAlerted()
+	s.alerts.tried = time.Now()
 	if err := saveAlerted(filepath.Join(s.data, alertedName), known); err != nil {
 		log.Printf("alert list: %v", err) // the entries are passed over until it can be saved
+		return
 	}
+	s.alerts.unsaved = false
+}
+
+// retryAlerted rewrites the list if that is still to be done and was last tried at least wait ago. A restart
+// before it is done would take the entries for alerted about. It says whether it is still to be done.
+func (s *scanner) retryAlerted(wait time.Duration) bool {
+	s.alerts.mu.Lock()
+	defer s.alerts.mu.Unlock()
+	if s.alerts.unsaved && time.Since(s.alerts.tried) >= wait {
+		s.rewriteAlerted()
+	}
+	return s.alerts.unsaved
 }

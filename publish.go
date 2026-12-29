@@ -347,3 +347,10 @@ func saveAlerted(path string, seen map[string]int64) error {
 	}
 	return replaceFile(path, string(b))
 }
+
+func replaceFile(path, content string) error {
+	if err := os.WriteFile(path+".new", []byte(content), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".new", path)
+}

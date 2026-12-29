@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lightningdocfd/holyarrs-integrity/check"
 )
 
 func alertCount(h *recorder) int {
@@ -200,4 +202,68 @@ func TestAlertListInMemoryWins(t *testing.T) {
 	if n := alertCount(host); n != 2 {
 		t.Errorf("%d alerts, want 2", n)
 	}
+}
+
+// What could not be taken back from the list is written as soon as it can be, so that a restart sends it.
+func TestRefusedAlertOutlastsARestart(t *testing.T) {
+	for _, when := range []string{"while running", "on stopping"} {
+		t.Run(when, func(t *testing.T) {
+			media, data := t.TempDir(), t.TempDir()
+			write(t, filepath.Join(media, "a.mkv"), "not a video")
+			var mend func()
+			url, taken := refusingHost(t, func() { mend = blockWrites(t, data, alertedName) })
+			env := func() *scanner {
+				return testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": url}, map[string]string{"movies": media})
+			}
+			s := env()
+			s.retry = 0
+			ctx := context.Background()
+			if _, err := s.pass(ctx); err != nil {
+				t.Fatal(err)
+			}
+			s.saveAgain(ctx) // still not writable
+			mend()
+			if when == "while running" {
+				s.saveAgain(ctx)
+			} else {
+				stopped, stop := context.WithCancel(ctx)
+				stop()
+				s.scan(stopped, time.Hour)
+			}
+			env().publish(ctx)
+			if len(*taken) != 1 {
+				t.Errorf("taken: %q", *taken)
+			}
+		})
+	}
+}
+
+// A list that cannot be read or written neither lets an alert repeat nor lets one out unnoted.
+func TestAlertListFaults(t *testing.T) {
+	media, data, host, env := scannedTwice(t)
+	s := env()
+	ctx := context.Background()
+	s.publish(ctx)
+	want := func(n int, when string) {
+		t.Helper()
+		if got := alertCount(host); got != n {
+			t.Fatalf("%s: %d alerts, want %d", when, got, n)
+		}
+	}
+	write(t, filepath.Join(data, alertedName), "{not json")
+	s.publish(ctx)
+	want(1, "corrupt list")
+	move(t, data, data+".away")
+	s.publish(ctx)
+	want(1, "folder away")
+	move(t, data+".away", data)
+
+	c := filepath.Join(media, "c.mkv")
+	s.records[c] = record{Result: check.Result{Path: c, Status: check.Bad}, ModTime: 1}
+	mend := blockWrites(t, data, alertedName)
+	s.publish(ctx)
+	want(1, "list not writable")
+	mend()
+	s.publish(ctx)
+	want(2, "writable again")
 }

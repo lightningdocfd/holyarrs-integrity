@@ -369,6 +369,7 @@ func (s *scanner) saveAll(ctx context.Context) {
 
 // saveAgain tries once more when results could not be saved a while ago, and says whether it tried.
 func (s *scanner) saveAgain(ctx context.Context) bool {
+	s.retryAlerted(s.retry)
 	if s.saveErr == nil || time.Since(s.tried) < s.retry {
 		return false
 	}
@@ -438,13 +439,6 @@ func (s *scanner) writeReport() error {
 	return replaceFile(filepath.Join(s.data, reportName), head+"\n\nDamaged:\n"+bad.String()+"\nCould not be judged:\n"+unjudged.String())
 }
 
-func replaceFile(path, content string) error {
-	if err := os.WriteFile(path+".new", []byte(content), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(path+".new", path)
-}
-
 // announce sends the widget, as every start must, trying for a minute while HolyArrs is still starting.
 func (s *scanner) announce(ctx context.Context) {
 	s.saveAll(ctx) // a restart must not let an alert out before it is known that results can be saved
@@ -479,12 +473,13 @@ func runPlugin(ctx context.Context) error {
 // scan runs passes until stopped. A failed write must not end the plugin: HolyArrs would
 // leave it off and import downloads unchecked.
 func (s *scanner) scan(ctx context.Context, every time.Duration) {
+	defer s.retryAlerted(0) // the last chance before a restart reads the file
 	for s.waitForHours(ctx) {
 		s.checkSetup(ctx)
 		s.pass(ctx)
 		for next := time.Now().Add(every); time.Now().Before(next); {
 			wait := time.Until(next)
-			if s.saveErr != nil {
+			if s.retryAlerted(s.retry) || s.saveErr != nil {
 				wait = min(wait, s.retry)
 			}
 			select {
