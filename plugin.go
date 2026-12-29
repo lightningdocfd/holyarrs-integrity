@@ -194,9 +194,7 @@ func (s *scanner) find(ctx context.Context) (files map[string]fs.FileInfo, compl
 			return nil
 		})
 		if err != nil || !whole || found == 0 {
-			if ctx.Err() == nil {
-				log.Printf("folder %s: keeping earlier results, its file list is empty or incomplete", name)
-			}
+			log.Printf("folder %s: keeping earlier results, its file list is empty or incomplete", name)
 			partial = append(partial, root)
 			continue
 		}
