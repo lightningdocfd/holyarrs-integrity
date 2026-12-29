@@ -334,12 +334,12 @@ func TestDamagedListPlacesAndReplaced(t *testing.T) {
 	if _, err := s.pass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	list, _ := s.damagedList()
+	list, _, _ := s.damagedList()
 	if len(list) != 1 || !slices.Equal(list[0].Places, []place{{"movies", "tv/a.mkv"}, {"tv", "a.mkv"}}) {
 		t.Fatalf("places: %+v", list)
 	}
 	write(t, bad, "a new copy with the same name")
-	if list, more := s.damagedList(); len(list) != 0 || more != 0 {
+	if list, more, _ := s.damagedList(); len(list) != 0 || more != 0 {
 		t.Errorf("a replaced file is still listed: %+v", list)
 	}
 }

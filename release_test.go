@@ -102,7 +102,7 @@ func TestOldVerdictsAreNotOffered(t *testing.T) {
 	old := badRecord("/m/a.mkv")
 	old.Rules--
 	s := &scanner{records: map[string]record{old.Path: old, "/m/b.mkv": badRecord("/m/b.mkv")}}
-	if list, _ := s.damagedList(); len(list) != 1 || list[0].Name != "b.mkv" {
+	if list, _, _ := s.damagedList(); len(list) != 1 || list[0].Name != "b.mkv" {
 		t.Errorf("%+v", list)
 	}
 }

@@ -39,6 +39,15 @@ func (s *scanner) dataFolder() (fs.FileInfo, error) {
 	return dir, nil
 }
 
+// sameFolder checks that the data folder is still the one seen before.
+func (s *scanner) sameFolder(before fs.FileInfo) error {
+	now, err := s.dataFolder()
+	if err == nil && !os.SameFile(before, now) {
+		err = fmt.Errorf("%w: it changed during the read", errNoFolder)
+	}
+	return err
+}
+
 // load takes the stored results. It is for before anything else reads s.records.
 func (s *scanner) load() error {
 	records, dir, err := s.read()
@@ -59,11 +68,7 @@ func (s *scanner) read() (map[string]record, fs.FileInfo, error) {
 	f, err := openResults(filepath.Join(s.data, resultsName))
 	if errors.Is(err, fs.ErrNotExist) {
 		// No file means no results only if the folder stayed while it was looked for.
-		now, err := s.dataFolder()
-		if err == nil && !os.SameFile(dir, now) {
-			err = fmt.Errorf("%w: it changed during the read", errNoFolder)
-		}
-		if err != nil {
+		if err := s.sameFolder(dir); err != nil {
 			return nil, nil, err
 		}
 		return records, dir, nil
@@ -80,6 +85,10 @@ func (s *scanner) read() (map[string]record, fs.FileInfo, error) {
 			records[r.Path] = r
 		}
 		if errors.Is(err, io.EOF) {
+			// Saving goes by path, so what was read must be from the folder that is there now.
+			if err := s.sameFolder(dir); err != nil {
+				return nil, nil, err
+			}
 			return records, dir, nil
 		}
 		if err != nil {
@@ -103,7 +112,9 @@ func (s *scanner) reload() error {
 		if err != nil || os.SameFile(dir, s.folder) {
 			return err
 		}
-		s.unloaded = true
+		// What was wrong before is not what keeps the page from being complete during this read.
+		s.unloaded, s.stuck, s.resultsErr = true, false, nil
+		s.setNotes()
 	}
 	records, dir, err := s.read()
 	if err == nil {
@@ -129,7 +140,7 @@ func (s *scanner) reload() error {
 			return errors.Join(err, dirErr)
 		}
 		if s.folder == nil || !os.SameFile(dir, s.folder) { // tries at another folder's file do not count
-			s.folder, s.readFails, s.readFailed = dir, 0, time.Time{}
+			s.folder, s.readFails, s.readFailed, s.stuck = dir, 0, time.Time{}, false
 		}
 		if time.Since(s.readFailed) >= s.retry {
 			s.readFails, s.readFailed = s.readFails+1, time.Now()
@@ -142,7 +153,7 @@ func (s *scanner) reload() error {
 			return errors.Join(err, renameErr)
 		}
 		log.Printf("results unreadable %d times, kept as %s and started anew: %v", s.readFails, name, err)
-		s.setAside, s.unloaded = name, false
+		s.setAside, s.unloaded, s.readFails = name, false, 0 // the new file starts with no tries
 		s.setNotes()
 	}
 	return nil
