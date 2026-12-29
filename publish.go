@@ -267,7 +267,7 @@ func (s *scanner) alert(ctx context.Context, bad []record) {
 // is none to send. A non-nil only limits the new files to those in it.
 func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[string]int64) (send func()) {
 	s.sending.Wait()                  // one at a time, as each rewrites the alert list
-	before, stored := s.readAlerted() // the path to the modification time already reported
+	before, listed := s.readAlerted() // the path to the modification time already reported
 	now := map[string]int64{}
 	known := map[string]bool{}
 	for p, r := range s.records { // remember files that cannot be judged just now
@@ -294,6 +294,9 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 	for _, r := range bad {
 		key := alertKey(r.Path)
 		at, ok := before[key]
+		if stored, in := listed[key]; in && stored == r.ModTime { // memory may hold an older entry
+			at, ok = stored, true
+		}
 		if held, wanted := only[key]; only != nil && (!wanted || held != r.ModTime) {
 			if ok {
 				now[key] = at
@@ -307,7 +310,7 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 		}
 	}
 	if len(fresh) == 0 {
-		if !maps.Equal(stored, before) { // the folder there now lacks some, which a restart would repeat
+		if !maps.Equal(listed, before) { // the folder there now lacks some, which a restart would repeat
 			if err := s.noteAlerted(now); err != nil {
 				log.Printf("alert list: %v", err)
 			}
@@ -330,12 +333,13 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 	}
 	return func() {
 		err := s.host.send(ctx, alertWait, http.MethodPost, "/api/v1/plugin-hooks/notify", msg)
-		if err == nil {
-			return
+		if err != nil {
+			log.Printf("alert: %v", err)
 		}
-		log.Printf("alert: %v", err)
 		if errors.Is(err, errNotTaken) {
 			s.takeBack(sent, before, folder) // not delivered: try again later
+		} else {
+			s.delivered(sent)
 		}
 	}
 }
