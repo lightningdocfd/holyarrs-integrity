@@ -42,7 +42,7 @@ func TestOldVerdictsAreWaitingAndFirst(t *testing.T) {
 	}
 }
 
-// 0.4.2 changed what the checks find, so what 0.4.1 stored with rules 3 must not stand.
+// 0.4.3 changed what a reason says, so what 0.4.2 stored with rules 4 must not stand.
 func TestResultsFrom042AreCheckedAgain(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a.mkv")
 	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
