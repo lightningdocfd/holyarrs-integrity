@@ -18,7 +18,6 @@ import (
 type alertList struct {
 	mu      sync.Mutex // a message on its way takes back what it noted if it is refused
 	known   map[string]int64
-	noted   map[string]bool      // the entries of known that this run set itself
 	refused map[string][]refusal // entries lists may still hold although their message was not taken
 	unsaved bool                 // the last write of the list did not work
 	tried   time.Time            // when it was last tried
@@ -45,8 +44,8 @@ func (a *alertList) forget(match func(key string, r refusal) bool) {
 	}
 }
 
-// readAlerted adds the alert list in the data folder to the one in memory, as the file may be missing or
-// older. An entry this run set wins; of two only read from files, the later one does. It returns that and what the file holds, less what was refused.
+// readAlerted adds the alert list in the data folder to the one in memory, which wins, as the file may be
+// missing or older. It returns that and what the file holds, less what was refused.
 func (s *scanner) readAlerted() (known, listed map[string]int64) {
 	s.alerts.mu.Lock()
 	defer s.alerts.mu.Unlock()
@@ -73,11 +72,7 @@ func (s *scanner) mergeAlerted() (known, listed map[string]int64, clean bool) {
 		}
 	}
 	known = maps.Clone(listed)
-	for key, at := range s.alerts.known {
-		if file, in := known[key]; !in || s.alerts.noted[key] || at > file {
-			known[key] = at
-		}
-	}
+	maps.Copy(known, s.alerts.known)
 	s.alerts.known = known
 	return known, listed, len(listed) == len(stored)
 }
@@ -124,14 +119,6 @@ func (s *scanner) noteAlerted(now map[string]int64) (fs.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.alerts.noted == nil {
-		s.alerts.noted = map[string]bool{}
-	}
-	for key, at := range now {
-		if old, ok := s.alerts.known[key]; !ok || old != at {
-			s.alerts.noted[key] = true
-		}
-	}
 	s.alerts.known = now
 	return folder, nil
 }
@@ -153,7 +140,6 @@ func (s *scanner) takeBack(sent, before map[string]int64, folder fs.FileInfo) {
 	}
 	known := maps.Clone(s.alerts.known)
 	for key, at := range sent {
-		delete(s.alerts.noted, key)
 		if old, ok := before[key]; ok {
 			known[key] = old
 		} else {
@@ -165,10 +151,14 @@ func (s *scanner) takeBack(sent, before map[string]int64, folder fs.FileInfo) {
 	s.rewriteAlerted()
 }
 
-// rewriteAlerted writes the list without what was taken back. The caller holds alerts.mu.
+// rewriteAlerted writes the list without what was taken back. Where the file differs from memory it keeps its
+// own entry: only prepareAlert, which knows the video files, can tell which of the two is right. The caller
+// holds alerts.mu.
 func (s *scanner) rewriteAlerted() {
-	known, _, _ := s.mergeAlerted()
-	if _, err := s.writeAlerted(known); err != nil {
+	known, listed, _ := s.mergeAlerted()
+	list := maps.Clone(known)
+	maps.Copy(list, listed)
+	if _, err := s.writeAlerted(list); err != nil {
 		log.Printf("alert list: %v", err) // the entries are passed over until it can be saved
 	}
 }
