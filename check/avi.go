@@ -1,6 +1,7 @@
 package check
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -16,9 +17,9 @@ type aviState struct {
 	r                *Result
 	video            int
 	declared, frames int64
+	counted          int64 // where the last counted frame ends
 	stream           int
 	stop             bool
-	gap              bool // reading stopped early, so the frames were not all counted
 	unfinished       bool // the writer never filled in the sizes
 	movi             bool // the media list has been read
 	missing          int64
@@ -72,6 +73,9 @@ func checkAVI(ctx context.Context, f *os.File, r *Result) {
 	} else if s.late != "" {
 		r.bad("%s", s.late)
 	}
+	// Damage can stop the reading with frames still ahead, and then what was counted says nothing.
+	// Asked only of a file already found bad, so the verdict never rests on the answer.
+	more := r.Status == Bad && s.video >= 0 && (s.frames == 0 || s.declared-s.frames > max(250, s.declared/50)) && s.framesAfter(s.counted)
 	switch {
 	case s.r.Status == Unknown:
 	case s.video < 0:
@@ -80,14 +84,49 @@ func checkAVI(ctx context.Context, f *os.File, r *Result) {
 		} else {
 			r.bad("no streams")
 		}
-	case s.frames == 0 && !s.gap:
+	case s.frames == 0 && !more:
 		r.bad("no video frames")
 	default:
-		if s.declared > 0 && !s.unfinished && !s.gap && s.declared-s.frames > max(250, s.declared/50) {
+		if s.declared > 0 && !s.unfinished && !more && s.declared-s.frames > max(250, s.declared/50) {
 			r.bad("%d of %d declared video frames are present", s.frames, s.declared)
 		}
 		s.tally.report(r)
 	}
+}
+
+// framesAfter looks for a video frame, with another chunk following it, anywhere from off on.
+func (s *aviState) framesAfter(off int64) bool {
+	id := []byte{'0' + byte(s.video/10), '0' + byte(s.video%10), 'd'}
+	buf := make([]byte, 1<<20)
+	for ; off < s.r.Size && s.ctx.Err() == nil; off += int64(len(buf) - 3) {
+		n, _ := s.f.ReadAt(buf, off)
+		for i := 0; ; i++ {
+			j := bytes.Index(buf[i:n], id)
+			if j < 0 || i+j+4 > n {
+				break
+			}
+			if i += j; (buf[i+3] == 'c' || buf[i+3] == 'b') && s.chunkFollows(off+int64(i)) {
+				return true
+			}
+		}
+		if n < len(buf) {
+			break
+		}
+	}
+	return false
+}
+
+// chunkFollows tells a real frame from the same four letters in an index or in picture data.
+func (s *aviState) chunkFollows(off int64) bool {
+	var h [8]byte
+	if _, err := s.f.ReadAt(h[:], off); err != nil {
+		return false
+	}
+	n := int64(le.Uint32(h[4:]))
+	next := off + 8 + n
+	var b [5]byte
+	got, _ := s.f.ReadAt(b[:], next)
+	return n > 0 && got >= 4 && (chunkID.Match(b[:4]) || n&1 == 1 && got == 5 && chunkID.Match(b[1:]))
 }
 
 // unsized reports a size left blank by a writer that streamed or was stopped.
@@ -131,7 +170,7 @@ func (s *aviState) walk(off, end int64, depth int, complete bool) {
 				return
 			}
 			s.problem(depth, complete, "unreadable chunk at byte %d", off)
-			s.stop, s.gap = true, depth > 0 || !s.movi
+			s.stop = true
 			return
 		}
 		if s.unfinished && id == "LIST" && unsized(n) {
@@ -140,8 +179,7 @@ func (s *aviState) walk(off, end int64, depth int, complete bool) {
 		if n > end-off-8 {
 			s.problem(depth, complete && id != "LIST", "%q chunk at byte %d overruns its container", id, off)
 			if id != "LIST" {
-				// In a file cut short the last chunk overruns too, and then the count is right.
-				s.stop, s.gap = true, s.missing == 0 && (depth > 0 || !s.movi)
+				s.stop = true
 				return
 			}
 			n = end - off - 8 // still count what a cut-off list holds
@@ -180,6 +218,7 @@ func (s *aviState) walk(off, end int64, depth int, complete bool) {
 			}
 		case len(id) == 4 && id[2:] != "wb" && id[2:] != "tx" && id[2:] != "pc" && s.video >= 0 && id[:2] == string([]byte{'0' + byte(s.video/10), '0' + byte(s.video%10)}):
 			s.frames++
+			s.counted = off + 8 + n
 			if s.check == nil || n > 64<<20 {
 				break
 			}
@@ -204,9 +243,7 @@ func (s *aviState) walk(off, end int64, depth int, complete bool) {
 func (s *aviState) header(off, end int64, depth int) {
 	outer := s.r
 	s.r = &Result{Status: OK, Codec: outer.Codec}
-	gap := s.gap
 	s.walk(off, end, depth, true)
-	s.gap = gap // a badly written header does not stop the frames being counted
 	inner := s.r
 	s.r, s.stop = outer, inner.Status == Unknown
 	s.r.Codec = inner.Codec
