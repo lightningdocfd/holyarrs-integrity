@@ -18,6 +18,7 @@ type aviState struct {
 	declared, frames int64
 	stream           int
 	stop             bool
+	gap              bool // reading stopped early, so the frames were not all counted
 	unfinished       bool // the writer never filled in the sizes
 	movi             bool // the media list has been read
 	missing          int64
@@ -79,10 +80,10 @@ func checkAVI(ctx context.Context, f *os.File, r *Result) {
 		} else {
 			r.bad("no streams")
 		}
-	case s.frames == 0:
+	case s.frames == 0 && !s.gap:
 		r.bad("no video frames")
 	default:
-		if s.declared > 0 && !s.unfinished && s.declared-s.frames > max(250, s.declared/50) {
+		if s.declared > 0 && !s.unfinished && !s.gap && s.declared-s.frames > max(250, s.declared/50) {
 			r.bad("%d of %d declared video frames are present", s.frames, s.declared)
 		}
 		s.tally.report(r)
@@ -130,7 +131,7 @@ func (s *aviState) walk(off, end int64, depth int, complete bool) {
 				return
 			}
 			s.problem(depth, complete, "unreadable chunk at byte %d", off)
-			s.stop = true
+			s.stop, s.gap = true, depth > 0 || !s.movi
 			return
 		}
 		if s.unfinished && id == "LIST" && unsized(n) {
@@ -139,7 +140,8 @@ func (s *aviState) walk(off, end int64, depth int, complete bool) {
 		if n > end-off-8 {
 			s.problem(depth, complete && id != "LIST", "%q chunk at byte %d overruns its container", id, off)
 			if id != "LIST" {
-				s.stop = true
+				// In a file cut short the last chunk overruns too, and then the count is right.
+				s.stop, s.gap = true, s.missing == 0 && (depth > 0 || !s.movi)
 				return
 			}
 			n = end - off - 8 // still count what a cut-off list holds
@@ -202,7 +204,9 @@ func (s *aviState) walk(off, end int64, depth int, complete bool) {
 func (s *aviState) header(off, end int64, depth int) {
 	outer := s.r
 	s.r = &Result{Status: OK, Codec: outer.Codec}
+	gap := s.gap
 	s.walk(off, end, depth, true)
+	s.gap = gap // a badly written header does not stop the frames being counted
 	inner := s.r
 	s.r, s.stop = outer, inner.Status == Unknown
 	s.r.Codec = inner.Codec
