@@ -20,7 +20,7 @@ import (
 )
 
 // rulesVersion changes when the checks change, so every stored file is checked again.
-const rulesVersion = 3
+const rulesVersion = 4
 
 const (
 	settle      = 10 * time.Minute // files newer than this may still be copying
