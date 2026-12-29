@@ -147,6 +147,7 @@ func (s *scanner) publish(ctx context.Context) (retry bool) {
 	}
 	bad, retry := s.widget(ctx)
 	if s.resultsErr != nil {
+		s.readAlerted() // its folder may drop before the alert can go out
 		s.held = map[string]int64{}
 		for _, r := range bad {
 			s.held[alertKey(r.Path)] = r.ModTime
@@ -265,16 +266,8 @@ func (s *scanner) alert(ctx context.Context, bad []record) {
 // prepareAlert notes the newly damaged files and returns what sends the message about them, or nil when there
 // is none to send. A non-nil only limits the new files to those in it.
 func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[string]int64) (send func()) {
-	s.sending.Wait() // one at a time, as each rewrites the alert list
-	path := filepath.Join(s.data, alertedName)
-	before := map[string]int64{} // path to the modification time already reported
-	if b, err := os.ReadFile(path); err == nil {
-		if err := json.Unmarshal(b, &before); err != nil {
-			log.Printf("alert list unreadable, starting again: %v", err)
-		}
-	}
-	maps.Copy(before, s.alerted) // the file in the folder there now may be missing or older
-	s.alerted = before
+	s.sending.Wait()                  // one at a time, as each rewrites the alert list
+	before, stored := s.readAlerted() // the path to the modification time already reported
 	now := map[string]int64{}
 	known := map[string]bool{}
 	for p, r := range s.records { // remember files that cannot be judged just now
@@ -297,6 +290,7 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 		}
 	}
 	var fresh []string
+	sent := map[string]int64{}
 	for _, r := range bad {
 		key := alertKey(r.Path)
 		at, ok := before[key]
@@ -309,9 +303,15 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 		now[key] = r.ModTime
 		if !ok || at != r.ModTime {
 			fresh = append(fresh, clean(filepath.Base(r.Path), 255))
+			sent[key] = r.ModTime
 		}
 	}
 	if len(fresh) == 0 {
+		if !maps.Equal(stored, before) { // the folder there now lacks some, which a restart would repeat
+			if err := s.noteAlerted(now); err != nil {
+				log.Printf("alert list: %v", err)
+			}
+		}
 		return nil
 	}
 	text := strings.Join(fresh[:min(len(fresh), 10)], "\n")
@@ -320,11 +320,14 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 	}
 	msg := map[string]string{"subject": fmt.Sprintf("Damaged video files: %d new", len(fresh)), "text": fit(text, 1000)}
 	// Saved before sending: a slow or half-delivered message must not repeat.
-	if err := saveAlerted(path, now); err != nil {
+	if err := s.noteAlerted(now); err != nil {
 		log.Printf("alert list: %v", err)
 		return nil
 	}
-	s.alerted = now
+	folder, err := s.dataFolder() // where it was noted
+	if err != nil {
+		log.Printf("alert list: %v", err)
+	}
 	return func() {
 		err := s.host.send(ctx, alertWait, http.MethodPost, "/api/v1/plugin-hooks/notify", msg)
 		if err == nil {
@@ -332,10 +335,7 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 		}
 		log.Printf("alert: %v", err)
 		if errors.Is(err, errNotTaken) {
-			s.alerted = before                                // the next alert waits for this one, so it sees it
-			if err := saveAlerted(path, before); err != nil { // not delivered: try again later
-				log.Printf("alert list: %v", err)
-			}
+			s.takeBack(sent, before, folder) // not delivered: try again later
 		}
 	}
 }
