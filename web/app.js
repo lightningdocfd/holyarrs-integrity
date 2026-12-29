@@ -165,6 +165,8 @@
   // suitable keeps this slot's releases refused for nothing but the copy already being good enough.
   function suitable(r, slot) {
     if (r.state === "turned_down" || r.turned_down_for) return false;
+    // HolyArrs stops at "good enough" before its minimum score, so a poor release, such as an upscale, gets this far
+    if (r.points < 0) return false;
     if (r.slot_id && r.slot_id !== slot && !(r.slot_ids || []).includes(slot)) return false;
     const fails = (r.reasons || []).filter((x) => x.effect === "fail");
     if (!fails.length && (r.needs_force || r.outcome === "refused" || r.state === "refused")) return false;

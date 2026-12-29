@@ -109,7 +109,7 @@ Off until you turn on **Check downloads** and give the plugin your `downloads` f
 Lists the damaged files of the last scan, without any replaced since under the same name. Nothing happens until you press.
 
 1. **Find a new copy** finds the title and searches, without grabbing anything.
-2. It offers up to 3 releases that were refused for nothing but your copy already being good enough, most seeders first. Releases you turned down before, for any episode, are left out. One with the same name as the damaged copy comes last and is labelled. When there are none, it says how many others HolyArrs lists, such as ones of the same quality.
+2. It offers up to 3 releases that were refused for nothing but your copy already being good enough, most seeders first. Releases HolyArrs scores below zero are left out. Check the name before you confirm: a release can score less than your copy or lack one of its languages. Releases you turned down before, for any episode, are left out. One with the same name as the damaged copy comes last and is labelled. When there are none, it says how many others HolyArrs lists, such as ones of the same quality.
 3. **Use this one**, then **Replace the damaged file with this**, sends it to your downloader.
 
 It offers nothing for a file that matches no title, holds several episodes, or already has a download running. The person pressing needs the right to manage the Library.
