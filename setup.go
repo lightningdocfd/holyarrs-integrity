@@ -87,7 +87,17 @@ func (s *scanner) checkSetup(ctx context.Context) {
 
 // setNotes rebuilds the notes from what is known.
 func (s *scanner) setNotes() {
-	var notes []string
+	notes := s.currentNotes()
+	for _, n := range notes {
+		log.Print(n)
+	}
+	s.recMu.Lock()
+	s.notes = notes
+	s.recMu.Unlock()
+}
+
+// currentNotes is what there is to warn about just now.
+func (s *scanner) currentNotes() (notes []string) {
 	if s.filmsElsewhere {
 		notes = append(notes, "Films cannot be replaced: for movies, approve the folder HolyArrs uses as its movie library.")
 	}
@@ -99,18 +109,15 @@ func (s *scanner) setNotes() {
 		notes = append(notes, "Results are not saved and alerts wait: the plugin's data folder cannot be reached. Check the disk with HolyArrs' config folder.")
 	case s.unloaded && s.stuck:
 		notes = append(notes, "Stored results cannot be read or renamed, so alerts wait: check that the plugin's data folder can be written and its disk is not full or read-only.")
-	case s.unloaded && s.saveErr != nil:
+	case s.unloaded && s.resultsErr != nil:
 		notes = append(notes, "Stored results cannot be read, so alerts wait: check who may read results.jsonl. After about an hour it is renamed and kept.")
+	case s.unloaded:
+		notes = append(notes, "Stored results are not read yet, so this list may be incomplete.")
 	case s.saveErr != nil:
 		notes = append(notes, "Results cannot be saved: check that the disk with HolyArrs' config folder is not full or read-only.")
 	}
 	if s.checkDownloads && s.downloads == "" {
 		notes = append(notes, "Downloads are not checked: approve a downloads folder, or turn Check downloads off.")
 	}
-	for _, n := range notes {
-		log.Print(n)
-	}
-	s.recMu.Lock()
-	s.notes = notes
-	s.recMu.Unlock()
+	return notes
 }

@@ -195,6 +195,7 @@ func (s *scanner) damaged() (bad []record) {
 
 // widget shows the results on the Home widget and returns the damaged files, newest findings first.
 func (s *scanner) widget(ctx context.Context) (bad []record, retry bool) {
+	s.widgetNotes = s.notes
 	if s.host.target == "" || ctx.Err() != nil {
 		return nil, false
 	}

@@ -47,6 +47,7 @@ type record struct {
 type scanner struct {
 	checkDownloads bool
 	notes          []string  // folder mistakes, guarded by recMu
+	widgetNotes    []string  // those the widget last carried
 	filmsElsewhere bool      // the last folder check that worked found no film in place
 	saveErr        error     // why results or the report cannot be saved just now
 	resultsErr     error     // why the results file cannot; alerts wait for this one only
@@ -73,6 +74,7 @@ type scanner struct {
 
 	mu      sync.Mutex
 	recMu   sync.RWMutex // guards changes to records against the page's reads
+	loadMu  sync.Mutex   // one reload at a time
 	records map[string]record
 
 	// the damaged files, by modification time, of an alert kept back because of resultsErr; nil when none was
@@ -135,6 +137,7 @@ func newScanner(getenv func(string) string) (*scanner, error) {
 	if err := s.load(); err != nil { // the file may be readable later, so it is left as it is
 		s.unloaded = true
 		log.Printf("earlier results unreadable: %v", err)
+		s.setNotes() // the page must not pass for complete while the next read is slow
 	}
 	return s, nil
 }
@@ -332,25 +335,10 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 	return checked, s.saveErr
 }
 
-// save rewrites the results file with one line per known file.
-func (s *scanner) save() error {
-	var b strings.Builder
-	for _, p := range slices.Sorted(maps.Keys(s.records)) {
-		line, err := json.Marshal(s.records[p])
-		if err != nil {
-			return err
-		}
-		b.Write(line)
-		b.WriteByte('\n')
-	}
-	return replaceFile(filepath.Join(s.data, resultsName), b.String())
-}
-
 // saveAll writes everything known, and starts the results file anew for the checks to come. It and the
 // three below are for the caller that holds s.mu or is the only goroutine.
 func (s *scanner) saveAll(ctx context.Context) {
 	s.out.Close() // harmless when none is open
-	unread, stuck := s.unloaded, s.stuck
 	err := s.reload()
 	if err == nil {
 		err = s.save()
@@ -360,7 +348,8 @@ func (s *scanner) saveAll(ctx context.Context) {
 	s.out, openErr = os.OpenFile(filepath.Join(s.data, resultsName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	s.resultsErr = errors.Join(err, openErr)
 	s.saved(ctx, errors.Join(s.resultsErr, s.writeReport()))
-	if (unread != s.unloaded || stuck != s.stuck) && s.saveErr != nil { // still failing, but not as shown
+	// Still failing, but not as the page or the widget last showed it.
+	if now := s.currentNotes(); s.saveErr != nil && !(slices.Equal(now, s.notes) && slices.Equal(now, s.widgetNotes)) {
 		s.setNotes()
 		s.widget(ctx)
 	}
@@ -381,7 +370,7 @@ func (s *scanner) keep(ctx context.Context, r record) {
 	if err == nil {
 		_, err = s.out.Write(append(line, '\n'))
 	}
-	if err != nil {
+	if err != nil && !errors.Is(s.resultsErr, errNoFolder) { // which says why, and is what the warning follows
 		s.resultsErr = err
 	}
 	s.failed(ctx, err)

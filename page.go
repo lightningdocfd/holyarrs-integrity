@@ -42,9 +42,12 @@ type place struct {
 	Path   string `json:"path"`
 }
 
+// statFile is a variable so that a test can act while the page looks at its files.
+var statFile = os.Stat
+
 // replaced reports whether the file now at a record's path is not the one that was judged.
 func (r record) replaced() bool {
-	info, err := os.Stat(r.Path)
+	info, err := statFile(r.Path)
 	return err == nil && (info.Size() != r.Size || info.ModTime().UnixNano() != r.ModTime)
 }
 
@@ -54,9 +57,11 @@ type fileAnswer struct {
 	Body   []byte `json:"body,omitempty"`
 }
 
-// damagedList is what the page shows, newest findings first.
-func (s *scanner) damagedList() (list []damaged, more int) {
+// damagedList is what the page shows, newest findings first, and the notes as they were when the list was
+// taken: a read that finishes meanwhile must not clear its note from a list made without it.
+func (s *scanner) damagedList() (list []damaged, more int, notes []string) {
 	s.recMu.RLock()
+	notes = s.notes
 	var bad []record
 	for _, p := range slices.Sorted(maps.Keys(s.records)) {
 		if r := s.records[p]; r.Status == check.Bad && r.Rules == rulesVersion { // older checks may have been wrong, so it is judged again first
@@ -85,16 +90,13 @@ func (s *scanner) damagedList() (list []damaged, more int) {
 		}
 		list = append(list, d)
 	}
-	return list, more
+	return list, more, notes
 }
 
 func (s *scanner) pageFile(path string) fileAnswer {
 	switch strings.TrimPrefix(path, "/") {
 	case "index.html":
-		list, more := s.damagedList()
-		s.recMu.RLock()
-		notes := s.notes
-		s.recMu.RUnlock()
+		list, more, notes := s.damagedList()
 		data, err := json.Marshal(map[string]any{"files": list, "more": more, "notes": notes, "waiting": s.waiting()}) // escapes <, so it cannot end its element
 		if err != nil {
 			log.Printf("page: %v", err)
