@@ -114,6 +114,11 @@ async function main() {
   await p.press("Find a new copy");
   assert.strictEqual(p.posts().length, 2, "sent twice");
 
+  // a release HolyArrs scores below zero is never offered, however many seeders it has
+  p = page([film], movie({}, [release(23, 900, { points: -50 }), release(24, 2, { points: 0 }), release(25, 1, { points: 15 })]));
+  await p.press("Find a new copy");
+  assert.deepStrictEqual([...p.text().match(/Film\.2020\.R\d+/g)], ["Film.2020.R24", "Film.2020.R25"], p.text());
+
   // the damaged release itself comes last and is labelled
   p = page([film], movie({}, [release(11, 50, { name: "film 2020 old" }), release(12, 2)]));
   await p.press("Find a new copy");
