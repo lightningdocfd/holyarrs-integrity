@@ -290,6 +290,22 @@ async function main() {
   q = await none(show([{ id: 1, slots: [at] }, { id: 2, slots: [{ ...at, id: 22 }] }]), "more than one episode", ep);
   assert.strictEqual(q.posts().length, 0);
 
+  // anyone but the owner is given no plugin_file, so an episode is matched by the title's copies
+  const bare = { id: 21, version_id: 1, state: "in_library", file_id: 7 };
+  const copy = { ID: 7, VersionID: 1, RelativePath: "Show (US)/S01E01.mkv", Size: 5 };
+  const viewer = (eps, files) => ({ ...show(eps), "GET /api/v1/titles/8/copies": [200, { files }] });
+  p = page([ep], viewer([{ id: 1, slots: [{ id: 20, file_id: 6 }] }, { id: 2, slots: [bare] }], [{ ...copy, ID: 6, RelativePath: "Show (US)/S01E02.mkv" }, copy]));
+  await p.press("Find a new copy");
+  assert.deepStrictEqual({ ...p.posts()[0]?.body }, { slot_id: 21, choose: false }, p.text());
+  q = await none(viewer([{ id: 2, slots: [bare] }], [{ ...copy, Size: 6 }]), "has changed since", ep);
+  assert.strictEqual(q.posts().length, 0);
+  q = await none(viewer([{ id: 2, slots: [bare] }], [{ ...copy, RelativePath: "Show (US)/extras/S01E01.mkv" }]), "not which of its slots", ep);
+  assert.strictEqual(q.posts().length, 0);
+  q = await none(viewer([{ id: 1, slots: [bare] }, { id: 2, slots: [{ ...bare, id: 22 }] }], [copy]), "more than one episode", ep);
+  assert.strictEqual(q.posts().length, 0);
+  q = await none(viewer([{ id: 1, slots: [bare] }, { id: 2, slots: [{ ...bare, id: 22, file_id: 9 }] }], [copy, { ...copy, ID: 9, VersionID: 2 }]), "Two copies", ep);
+  assert.strictEqual(q.posts().length, 0);
+
   p = page([], {}, "", ["Films cannot be replaced: wrong folder."]);
   assert.ok(p.text().includes("wrong folder"), p.text());
 

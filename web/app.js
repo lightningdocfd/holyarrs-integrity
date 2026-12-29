@@ -110,35 +110,51 @@
     if (!found.length) throw failed || new Error("No title in HolyArrs has this file.");
     let changed = false;
     const changedSince = "This file has changed since it was checked, so nothing is offered. A later scan checks it again.";
-    const films = []; // a match in two titles cannot be told apart, so every candidate is asked
+    const matches = []; // a match in two titles cannot be told apart, so every candidate is asked
+    // copies gives the title's files at the judged path below the Library folder, unchanged since.
+    const copies = async (t, folder) => {
+      if (!file.places.some((p) => p.folder === folder)) return [];
+      return ((await api("GET", "/api/v1/titles/" + t.id + "/copies")).files || []).filter((f) => {
+        // exact path: a looser match could take an unlisted copy in a subfolder for this one
+        if (!file.places.some((p) => p.folder === folder && p.path === f.RelativePath)) return false;
+        if (unchanged(file, f)) return true;
+        changed = true;
+        return false;
+      });
+    };
+    const oneEpisode = (hits) => {
+      if (hits.length > 1) throw new Error("This file holds more than one episode. Replace it from the show's page in HolyArrs.");
+      return hits[0];
+    };
     for (const { t } of found) {
       if (t.kind === "movie") {
-        // a film's slot names no path: its copies give the path below the Library folder, and the size
-        const files = (await api("GET", "/api/v1/titles/" + t.id + "/copies")).files || [];
-        for (const f of files) {
-          // exact path: a looser match could take an unlisted copy in a subfolder for this one
-          if (!file.places.some((p) => p.folder === "movies" && p.path === f.RelativePath)) continue;
-          if (unchanged(file, f)) films.push({ t, f });
-          else changed = true;
-        }
+        // a film's slot names no path: its copies give the path, and the size
+        for (const f of await copies(t, "movies")) matches.push({ t, f });
         continue;
       }
       const episodes = (await api("GET", "/api/v1/titles/" + t.id + "/episodes")).episodes || [];
-      const same = (s) => {
+      const held = (test) => oneEpisode(episodes.map((e) => (e.slots || []).filter(test)).filter((h) => h.length));
+      // HolyArrs names an episode's file to the owner only; anyone else's is matched by its copies, as a film's is
+      if (!episodes.some((e) => (e.slots || []).some((s) => s.plugin_file))) {
+        for (const f of await copies(t, "tv")) {
+          const slots = held((s) => fileID(s) === f.ID);
+          if (slots) matches.push({ t, f, slots });
+        }
+        continue;
+      }
+      const slots = held((s) => {
         if (!inPlaces(file, s.plugin_file)) return false;
         if (unchanged(file, s.file)) return true;
         changed = true;
         return false;
-      };
-      const hits = episodes.map((e) => (e.slots || []).filter(same)).filter((h) => h.length);
-      if (hits.length > 1) throw new Error("This file holds more than one episode. Replace it from the show's page in HolyArrs.");
-      if (hits.length) return { title: t.id, slot: hits[0].find(busy) || hits[0][0] }; // plugin_file is exact
+      });
+      if (slots) return { title: t.id, slot: slots.find(busy) || slots[0] }; // plugin_file is exact
     }
-    if (films.length > 1) throw new Error("Two copies of this film look the same. Replace it from the title's page in HolyArrs.");
-    if (films.length) {
-      const { t, f } = films[0];
-      const slots = ((await api("GET", "/api/v1/titles/" + t.id)).slots || []).filter((s) => fileID(s) === f.ID);
-      if (slots.length) return { title: t.id, slot: slots.find(busy) || slots[0] };
+    if (matches.length > 1) throw new Error("Two copies of this file look the same. Replace it from the title's page in HolyArrs.");
+    if (matches.length) {
+      const { t, f, slots } = matches[0];
+      const held = slots || ((await api("GET", "/api/v1/titles/" + t.id)).slots || []).filter((s) => fileID(s) === f.ID);
+      if (held.length) return { title: t.id, slot: held.find(busy) || held[0] };
     }
     if (changed) throw new Error(changedSince);
     throw failed || new Error("Found the title, but not which of its slots holds this file. Replace it from the title's page in HolyArrs.");
