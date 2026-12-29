@@ -369,7 +369,7 @@ func (s *scanner) keep(ctx context.Context, r record) {
 	if err == nil {
 		_, err = s.out.Write(append(line, '\n'))
 	}
-	if err != nil {
+	if err != nil && !errors.Is(s.resultsErr, errNoFolder) { // which says why, and is what the warning follows
 		s.resultsErr = err
 	}
 	s.failed(ctx, err)

@@ -131,6 +131,13 @@ func (s *scanner) save() error {
 	return root.Rename(resultsName+".new", resultsName)
 }
 
+// startingRead drops what was wrong before, which is not what keeps the page from being complete while a
+// folder that has returned or changed is read.
+func (s *scanner) startingRead() {
+	s.stuck, s.resultsErr = false, nil
+	s.setNotes()
+}
+
 // reload reads the stored results if that has not worked yet. Of two checks of a file the later one stays.
 // A file that stays unreadable is renamed, so that alerts do not wait for ever.
 // They are read again when the folder is not the one they came from, as when a disk is mounted over an empty one.
@@ -146,9 +153,11 @@ func (s *scanner) reload() error {
 		if err != nil || os.SameFile(dir, s.folder) {
 			return err
 		}
-		// What was wrong before is not what keeps the page from being complete during this read.
-		s.unloaded, s.stuck, s.resultsErr = true, false, nil
-		s.setNotes()
+		s.unloaded = true
+		s.startingRead()
+	} else if dir, err := s.dataFolder(); err == nil &&
+		(errors.Is(s.resultsErr, errNoFolder) || s.folder != nil && !os.SameFile(dir, s.folder)) {
+		s.startingRead()
 	}
 	records, dir, err := s.read()
 	if err == nil {

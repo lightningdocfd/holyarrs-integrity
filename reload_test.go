@@ -336,3 +336,37 @@ func TestSaveKeepsToTheFolderRead(t *testing.T) {
 		})
 	}
 }
+
+// A check that could not be stored while the folder was away does not leave its warning behind.
+func TestAwayWarningClearsAfterFailedKeep(t *testing.T) {
+	_, data, host, env := scannedTwice(t)
+	s := env()
+	ctx := context.Background()
+	move(t, data, data+".away")
+	s.saveAll(ctx)
+	s.keep(ctx, record{Result: check.Result{Path: "/x", Status: check.OK}})
+	move(t, data+".away", data)
+	if err := os.Mkdir(filepath.Join(data, reportName+".new"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s.saveAll(ctx)
+	if w := host.lastWidget(); strings.Contains(w, "cannot be reached") {
+		t.Errorf("widget: %s", w)
+	}
+}
+
+// So does a read that was waiting for the folder to return.
+func TestPageSaysNotReadAfterAwayAtStart(t *testing.T) {
+	_, data, _, env := scannedTwice(t)
+	move(t, data, data+".away")
+	s := env()
+	ctx := context.Background()
+	s.saveAll(ctx)
+	move(t, data+".away", data)
+	var page string
+	onRead(t, func() { page = string(s.pageFile("index.html").Body) })
+	s.saveAll(ctx)
+	if !strings.Contains(page, "not read yet") || strings.Contains(page, "cannot be reached") {
+		t.Errorf("page during the read: %s", page)
+	}
+}
