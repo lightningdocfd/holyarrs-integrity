@@ -166,7 +166,7 @@ func TestFreshStartDoesNotRepeatAlerts(t *testing.T) {
 	data := t.TempDir()
 	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": t.TempDir()})
 	seen := map[string]int64{"/away/a.mkv": 1, "/read/\uFFFD.mkv": 2, "/read/deleted.mkv": 3}
-	if err := saveAlerted(filepath.Join(data, alertedName), seen); err != nil {
+	if _, err := saveAlerted(data, seen); err != nil {
 		t.Fatal(err)
 	}
 	s.found = map[string]fs.FileInfo{"/read/\xff.mkv": nil}
@@ -301,7 +301,7 @@ func TestAlertListKeepsSharedNameUntilAllAreChecked(t *testing.T) {
 	data := t.TempDir()
 	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": t.TempDir()})
 	healthy, waiting := "/m/\xe8.mkv", "/m/\xe9.mkv"
-	if err := saveAlerted(filepath.Join(data, alertedName), map[string]int64{alertKey(waiting): 1}); err != nil {
+	if _, err := saveAlerted(data, map[string]int64{alertKey(waiting): 1}); err != nil {
 		t.Fatal(err)
 	}
 	s.found = map[string]fs.FileInfo{healthy: nil, waiting: nil}

@@ -144,7 +144,7 @@ func TestRefusedAlertKeepsAnotherList(t *testing.T) {
 	if err := os.Mkdir(disk, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveAlerted(filepath.Join(disk, alertedName), map[string]int64{old: info.ModTime().UnixNano()}); err != nil {
+	if _, err := saveAlerted(disk, map[string]int64{old: info.ModTime().UnixNano()}); err != nil {
 		t.Fatal(err)
 	}
 	url, taken := refusingHost(t, func() {
@@ -301,6 +301,9 @@ func TestRefusedWrittenWhenItsFolderReturns(t *testing.T) {
 	s.retry = 0
 	ctx := context.Background()
 	s.pass(ctx)
+	if !s.retryAlerted(0) {
+		t.Error("nothing left to write")
+	}
 	move(t, data, data+".second")
 	move(t, away, data)
 	s.saveAgain(ctx)
@@ -400,7 +403,7 @@ func TestAlertListRetryAndRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.noteAlerted(map[string]int64{"/a": 2}); err != nil {
+	if _, err := s.noteAlerted(map[string]int64{"/a": 2}); err != nil {
 		t.Fatal(err)
 	}
 	mend := blockWrites(t, data, alertedName)
@@ -408,12 +411,16 @@ func TestAlertListRetryAndRefusal(t *testing.T) {
 	if at := s.alerts.known["/a"]; at != 1 {
 		t.Errorf("the entry from before is %d, want 1", at)
 	}
+	s.delivered(map[string]int64{"/a": 1})
+	if len(s.alerts.refused["/a"]) != 1 {
+		t.Error("forgot the refusal of another entry")
+	}
 	mend()
 	if !s.retryAlerted(time.Hour) {
 		t.Error("written before its turn")
 	}
 	s.alerts.known = nil // another entry for the file is not the refused one
-	if err := saveAlerted(filepath.Join(data, alertedName), map[string]int64{"/a": 3}); err != nil {
+	if _, err := saveAlerted(data, map[string]int64{"/a": 3}); err != nil {
 		t.Fatal(err)
 	}
 	if known, _ := s.readAlerted(); known["/a"] != 3 {
@@ -484,5 +491,44 @@ func TestRefusalForgottenWhenTakenElsewhere(t *testing.T) {
 	s.pass(ctx)
 	if len(*taken) != 2 {
 		t.Errorf("taken: %q", *taken)
+	}
+}
+
+// Rewriting the list does not put an entry read earlier over a newer one a returning disk holds.
+func TestAlertListRewriteKeepsNewerEntry(t *testing.T) {
+	data := t.TempDir()
+	list := filepath.Join(data, alertedName)
+	write(t, list, `{"/a":1}`)
+	s := &scanner{data: data}
+	s.readAlerted() // the folder before holds an older entry
+	write(t, list, `{"/a":2}`)
+	mend := blockWrites(t, data, alertedName)
+	if _, err := s.noteAlerted(map[string]int64{"/a": 1, "/c": 1}); err == nil {
+		t.Fatal("written")
+	}
+	mend()
+	s.retryAlerted(0)
+	if got, err := os.ReadFile(list); string(got) != `{"/a":2}` {
+		t.Errorf("list: %s %v", got, err)
+	}
+}
+
+// What this run set wins over the file until it is taken back.
+func TestAlertListEntrySetThisRun(t *testing.T) {
+	data := t.TempDir()
+	list := filepath.Join(data, alertedName)
+	s := &scanner{data: data}
+	folder, err := s.noteAlerted(map[string]int64{"/a": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, list, `{"/a":2}`)
+	if known, _ := s.readAlerted(); known["/a"] != 1 {
+		t.Errorf("set this run: %v", known)
+	}
+	s.takeBack(map[string]int64{"/a": 1}, map[string]int64{"/a": 5}, folder)
+	write(t, list, `{"/a":7}`)
+	if known, _ := s.readAlerted(); known["/a"] != 7 {
+		t.Errorf("taken back: %v", known)
 	}
 }

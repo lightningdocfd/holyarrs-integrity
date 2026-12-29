@@ -311,7 +311,7 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 	}
 	if len(fresh) == 0 {
 		if !maps.Equal(listed, before) { // the folder there now lacks some, which a restart would repeat
-			if err := s.noteAlerted(now); err != nil {
+			if _, err := s.noteAlerted(now); err != nil {
 				log.Printf("alert list: %v", err)
 			}
 		}
@@ -323,13 +323,10 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 	}
 	msg := map[string]string{"subject": fmt.Sprintf("Damaged video files: %d new", len(fresh)), "text": fit(text, 1000)}
 	// Saved before sending: a slow or half-delivered message must not repeat.
-	if err := s.noteAlerted(now); err != nil {
-		log.Printf("alert list: %v", err)
-		return nil
-	}
-	folder, err := s.dataFolder() // where it was noted
+	folder, err := s.noteAlerted(now)
 	if err != nil {
 		log.Printf("alert list: %v", err)
+		return nil
 	}
 	return func() {
 		err := s.host.send(ctx, alertWait, http.MethodPost, "/api/v1/plugin-hooks/notify", msg)
@@ -342,14 +339,6 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 			s.delivered(sent)
 		}
 	}
-}
-
-func saveAlerted(path string, seen map[string]int64) error {
-	b, err := json.Marshal(seen)
-	if err != nil {
-		return err
-	}
-	return replaceFile(path, string(b))
 }
 
 func replaceFile(path, content string) error {
