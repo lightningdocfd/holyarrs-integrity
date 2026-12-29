@@ -24,25 +24,52 @@ var openResults = func(path string) (io.ReadCloser, error) { return os.Open(path
 // renameResults is a variable so that a test can have the rename refused, even for root.
 var renameResults = os.Rename
 
+// errNoFolder marks a read that never reached the results file, so it says nothing against the file.
+var errNoFolder = errors.New("no data folder")
+
+// dataFolder is the folder the results are kept in, if it is there just now.
+func (s *scanner) dataFolder() (fs.FileInfo, error) {
+	dir, err := os.Stat(s.data)
+	if err == nil && !dir.IsDir() {
+		err = fmt.Errorf("%s is not a folder", s.data)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errNoFolder, err)
+	}
+	return dir, nil
+}
+
 // load takes the stored results. It is for before anything else reads s.records.
 func (s *scanner) load() error {
-	records, err := s.read()
+	records, dir, err := s.read()
 	if err == nil {
-		s.records = records
+		s.records, s.folder = records, dir
 	}
 	return err
 }
 
 // read returns the stored results, all of them or none: lines read before a failure may be older
-// than ones further on. It leaves s.records alone, so it needs no lock.
-func (s *scanner) read() (map[string]record, error) {
+// than ones further on. It also returns the folder they are in. It changes nothing, so it needs no lock.
+func (s *scanner) read() (map[string]record, fs.FileInfo, error) {
+	dir, err := s.dataFolder()
+	if err != nil {
+		return nil, nil, err
+	}
 	records := map[string]record{}
 	f, err := openResults(filepath.Join(s.data, resultsName))
 	if errors.Is(err, fs.ErrNotExist) {
-		return records, nil
+		// No file means no results only if the folder stayed while it was looked for.
+		now, err := s.dataFolder()
+		if err == nil && !os.SameFile(dir, now) {
+			err = fmt.Errorf("%w: it changed during the read", errNoFolder)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		return records, dir, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 	in := bufio.NewReader(f) // takes a line of any length
@@ -53,35 +80,57 @@ func (s *scanner) read() (map[string]record, error) {
 			records[r.Path] = r
 		}
 		if errors.Is(err, io.EOF) {
-			return records, nil
+			return records, dir, nil
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 }
 
-// reload reads the stored results if that has not worked yet. What was checked since is newer and stays.
-// A file that stays unreadable is renamed, so that alerts do not wait for ever. The read holds only
-// loadMu, so a slow disk does not keep the page waiting.
+// reload reads the stored results if that has not worked yet. Of two checks of a file the later one stays.
+// A file that stays unreadable is renamed, so that alerts do not wait for ever.
+// They are read again when the folder is not the one they came from, as when a disk is mounted over an empty one.
+// The read holds only loadMu, so a slow disk does not keep the page waiting.
 func (s *scanner) reload() error {
 	s.loadMu.Lock()
 	defer s.loadMu.Unlock()
 	if !s.unloaded {
-		return nil
+		if s.folder == nil {
+			return nil
+		}
+		dir, err := s.dataFolder()
+		if err != nil || os.SameFile(dir, s.folder) {
+			return err
+		}
+		s.unloaded = true
 	}
-	records, err := s.read()
+	records, dir, err := s.read()
 	if err == nil {
 		s.recMu.Lock()
 		if s.gone != nil {
 			maps.DeleteFunc(records, func(p string, _ record) bool { return s.gone(p) })
 		}
-		maps.Copy(records, s.records) // as they are now, not as they were before the read
-		s.records, s.unloaded = records, false
+		// As they are now, not as they were before the read. Another folder may hold a newer check.
+		for p, r := range s.records {
+			if stored, ok := records[p]; !ok || !stored.Checked.After(r.Checked) {
+				records[p] = r
+			}
+		}
+		s.records, s.folder = records, dir
+		s.unloaded, s.stuck, s.readFails = false, false, 0
 		s.recMu.Unlock()
 		s.setNotes()
 	}
 	if err != nil {
+		// A folder that is away or changing is not a try at the file, which must not be renamed for it.
+		dir, dirErr := s.dataFolder()
+		if dirErr != nil || errors.Is(err, errNoFolder) {
+			return errors.Join(err, dirErr)
+		}
+		if s.folder == nil || !os.SameFile(dir, s.folder) { // tries at another folder's file do not count
+			s.folder, s.readFails, s.readFailed = dir, 0, time.Time{}
+		}
 		if time.Since(s.readFailed) >= s.retry {
 			s.readFails, s.readFailed = s.readFails+1, time.Now()
 		}

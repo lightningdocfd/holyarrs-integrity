@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -133,7 +134,7 @@ func TestResultsThatCannotBeRenamed(t *testing.T) {
 	if err := os.Remove(filepath.Join(data, alertedName)); err != nil {
 		t.Fatal(err)
 	}
-	failReads(t, "")
+	restore := failReads(t, "")
 	rename := renameResults
 	t.Cleanup(func() { renameResults = rename })
 	renameResults = func(string, string) error { return os.ErrPermission }
@@ -153,6 +154,11 @@ func TestResultsThatCannotBeRenamed(t *testing.T) {
 	if w := host.lastWidget(); !strings.Contains(w, "cannot be read or renamed") {
 		t.Errorf("widget: %s", w)
 	}
+	restore()
+	s.saveAll(ctx)
+	if s.stuck || s.unloaded {
+		t.Errorf("once read: stuck %v, unloaded %v", s.stuck, s.unloaded)
+	}
 }
 
 // A file reported before is not reported again while it has not been checked since a fresh start, not even
@@ -165,7 +171,8 @@ func TestFreshStartDoesNotRepeatAlerts(t *testing.T) {
 	if err := saveAlerted(filepath.Join(data, alertedName), seen); err != nil {
 		t.Fatal(err)
 	}
-	s.gone = func(p string) bool { return strings.HasPrefix(p, "/read/") }
+	s.found = map[string]fs.FileInfo{"/read/\xff.mkv": nil}
+	s.keyGone = forgets(nil, []string{"/read"}, []string{"/away"}, true)
 	s.records["/read/new.mkv"] = record{Result: check.Result{Path: "/read/new.mkv", Status: check.Bad}}
 	s.publish(context.Background()) // a new file, so the alert list is written again
 	b, err := os.ReadFile(filepath.Join(data, alertedName))
@@ -179,6 +186,135 @@ func TestFreshStartDoesNotRepeatAlerts(t *testing.T) {
 	want := map[string]int64{"/away/a.mkv": 1, "/read/\uFFFD.mkv": 2, "/read/new.mkv": 0}
 	if !maps.Equal(got, want) {
 		t.Errorf("alert list %v, want %v", got, want)
+	}
+}
+
+// A name that is not UTF-8 is forgotten once its file is deleted, so the same copy coming back is announced.
+// Until then it is kept, also while its folder is away, and alert lists from before still match.
+func TestAlertListForgetsDeletedNonUTF8Names(t *testing.T) {
+	// The folder is a link to a name that is not UTF-8 either, so folders must be compared as the list keeps them.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	media, link := filepath.Join(base, "films\xff"), filepath.Join(base, "movies")
+	if err := os.Mkdir(media, 0o700); err != nil {
+		t.Skipf("this filesystem takes only UTF-8 names: %v", err)
+	}
+	if err := os.Symlink(media, link); err != nil {
+		t.Fatal(err)
+	}
+	data, host, shows := t.TempDir(), newRecorder(t), t.TempDir()
+	film := filepath.Join(media, "am\xe9lie.h264")
+	// Each pass starts afresh, reading the alert list and the stored results as a restart does.
+	folders := map[string]string{"movies": link, "tv": shows}
+	start := func() *scanner {
+		return testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, folders)
+	}
+	pass := func(alerts int, when string) {
+		t.Helper()
+		s := start()
+		if _, err := s.pass(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if _, got := host.sent(); len(got) != alerts {
+			t.Fatalf("%s: %d alerts, want %d: %q", when, len(got), alerts, got)
+		}
+	}
+	// The list is only written for a new alert, so most steps bring one along in the other folder.
+	another := func(name string) { write(t, filepath.Join(shows, name), "not a video") }
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	put := func(content string, at time.Time) {
+		t.Helper()
+		write(t, film, content)
+		if err := os.Chtimes(film, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("not a video", stamp)
+	pass(1, "found")
+	away := filepath.Join(base, "away")
+	if err := os.Rename(film, away); err != nil { // as an unmounted drive leaves it: there, and empty
+		t.Fatal(err)
+	}
+	another("a.mkv")
+	pass(2, "folder away")
+	if err := os.Rename(away, film); err != nil {
+		t.Fatal(err)
+	}
+	pass(2, "folder back")
+	put("not a video", time.Now()) // too new to check
+	another("b.mkv")
+	pass(3, "being written")
+	put("not a video", stamp)
+	pass(3, "as before")
+	// With the stored results lost, only the alert list still knows the file.
+	lose := func() {
+		t.Helper()
+		if err := os.Remove(filepath.Join(data, resultsName)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lose()
+	s := start()
+	s.records[filepath.Join(shows, "new.mkv")] = badRecord(filepath.Join(shows, "new.mkv"))
+	s.publish(context.Background())            // before any scan, so nothing can be called gone
+	pass(4, "announced before the first scan") // new.mkv
+	lose()
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	another("link.mkv")
+	pass(5, "link missing")
+	if err := os.Symlink(media, link); err != nil {
+		t.Fatal(err)
+	}
+	pass(5, "link back")
+
+	lose()
+	folders["gone"] = filepath.Join(base, "nowhere") // a folder that cannot be located speaks for no other
+	if err := os.Remove(film); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(media, "stays.h264"), goodStream) // so the folder is not taken to be away
+	another("c.mkv")
+	pass(6, "deleted")
+	delete(folders, "gone")
+	put("not a video", stamp)
+	pass(7, "the same copy is back")
+	put(goodStream, stamp.Add(time.Minute))
+	another("d.mkv")
+	pass(8, "replaced by a good copy")
+	put("not a video", stamp)
+	pass(9, "the damaged copy is back over the good one")
+
+	lose()
+	delete(folders, "tv")
+	write(t, filepath.Join(media, "e.mkv"), "not a video")
+	pass(10, "folder no longer approved")
+	folders["tv"] = shows
+	pass(11, "approved again")
+}
+
+// Names that differ only in bytes that are not UTF-8 share a place in the alert list, which must last
+// until each of the files has been judged.
+func TestAlertListKeepsSharedNameUntilAllAreChecked(t *testing.T) {
+	host := newRecorder(t)
+	data := t.TempDir()
+	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": t.TempDir()})
+	healthy, waiting := "/m/\xe8.mkv", "/m/\xe9.mkv"
+	if err := saveAlerted(filepath.Join(data, alertedName), map[string]int64{alertKey(waiting): 1}); err != nil {
+		t.Fatal(err)
+	}
+	s.found = map[string]fs.FileInfo{healthy: nil, waiting: nil}
+	s.keyGone = func(string) bool { return false }
+	s.records[healthy] = record{Result: check.Result{Path: healthy, Status: check.OK}}
+	s.records["/m/new.mkv"] = badRecord("/m/new.mkv")
+	s.publish(context.Background())
+	s.records[waiting] = badRecord(waiting)
+	s.publish(context.Background())
+	if _, alerts := host.sent(); len(alerts) != 1 {
+		t.Errorf("%d alerts, want 1: %q", len(alerts), alerts)
 	}
 }
 
@@ -300,5 +436,185 @@ func TestHungReadDoesNotBlockThePage(t *testing.T) {
 	}
 	if strings.Contains(page(), unread) {
 		t.Error("the page still says the results are not read")
+	}
+}
+
+// move renames a folder, to take it away or bring it back.
+func move(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// storedFiles fails the test unless the results file still has both of the files scanned.
+func storedFiles(t *testing.T, media, data string) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(data, resultsName))
+	for _, name := range []string{"a.mkv", "b.mkv"} {
+		if !strings.Contains(string(got), filepath.Join(media, name)) {
+			t.Errorf("stored results lost %s: %q %v", name, got, err)
+		}
+	}
+}
+
+// A data folder that is away is not one without results, and no reason to rename them.
+func TestAwayDataFolderKeepsResults(t *testing.T) {
+	for _, when := range []string{"at start", "while unreadable"} {
+		t.Run(when, func(t *testing.T) {
+			media, data, _, env := scannedTwice(t)
+			away := data + ".away"
+			var s *scanner
+			if when == "at start" {
+				move(t, data, away)
+				s = env()
+			} else {
+				restore := failReads(t, "")
+				s = env()
+				move(t, data, away)
+				restore()
+			}
+			s.retry = 0
+			for range readTries + 2 {
+				s.saveAll(context.Background())
+			}
+			if !s.unloaded || s.stuck || s.setAside != "" || s.resultsErr == nil {
+				t.Errorf("unloaded %v, stuck %v, set aside %q, error %v", s.unloaded, s.stuck, s.setAside, s.resultsErr)
+			}
+			move(t, away, data)
+			s.saveAll(context.Background())
+			if s.unloaded || s.resultsErr != nil || len(s.records) != 2 {
+				t.Errorf("after return: unloaded %v, error %v, %d records", s.unloaded, s.resultsErr, len(s.records))
+			}
+			storedFiles(t, media, data)
+		})
+	}
+}
+
+// A disk mounted over the empty folder seen until then has its results read, not replaced. So does one that
+// drops and comes back.
+func TestDataFolderThatChangesIsReadAgain(t *testing.T) {
+	media, data, _, env := scannedTwice(t)
+	disk := data + ".disk"
+	move(t, data, disk)
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := env() // the empty mount point looks like a first run
+	c := filepath.Join(media, "c.mkv")
+	s.records[c] = record{Result: check.Result{Path: c, Status: check.Bad}}
+	ctx := context.Background()
+	s.saveAll(ctx)
+	if got, err := os.ReadFile(filepath.Join(data, resultsName)); !strings.Contains(string(got), c) {
+		t.Fatalf("first run not saved: %q %v", got, err)
+	}
+	empty := data + ".empty"
+	for range 2 {
+		move(t, data, empty) // mounted
+		move(t, disk, data)
+		s.saveAll(ctx)
+		storedFiles(t, media, data)
+		if got, _ := os.ReadFile(filepath.Join(data, resultsName)); !strings.Contains(string(got), c) || s.resultsErr != nil {
+			t.Errorf("check made meanwhile lost: %q %v", got, s.resultsErr)
+		}
+		move(t, data, disk) // dropped
+		move(t, empty, data)
+		s.saveAll(ctx)
+	}
+}
+
+// otherFolder puts an empty folder where the data folder was and returns where that one went.
+func otherFolder(t *testing.T, data, as string) (away string) {
+	t.Helper()
+	away = data + as
+	move(t, data, away)
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return away
+}
+
+// Tries at one folder's file say nothing about another's, nor do tries while the folder goes away.
+func TestFailedReadsBelongToOneFolder(t *testing.T) {
+	_, data, _, env := scannedTwice(t)
+	failReads(t, "")
+	s := env()
+	s.retry = 0
+	ctx := context.Background()
+	for range readTries - 1 {
+		s.saveAll(ctx)
+	}
+	real := openResults
+	openResults = func(path string) (io.ReadCloser, error) { // gone during the read
+		move(t, data, data+".gone")
+		defer func() { openResults = real }()
+		return real(path)
+	}
+	s.saveAll(ctx)
+	if s.readFails != readTries-1 || s.stuck {
+		t.Errorf("a folder that went away counted: %d tries, stuck %v", s.readFails, s.stuck)
+	}
+	move(t, data+".gone", data)
+	otherFolder(t, data, ".first")
+	s.saveAll(ctx)
+	if s.readFails != 1 || s.setAside != "" {
+		t.Errorf("another folder: %d tries, set aside %q", s.readFails, s.setAside)
+	}
+}
+
+// A folder that appears after the results were set aside is read like any other, not saved over.
+func TestSetAsideThenAnotherFolder(t *testing.T) {
+	media, data, _, env := scannedTwice(t)
+	disk := data + ".disk"
+	move(t, data, disk)
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(data, resultsName), "")
+	restore := failReads(t, "")
+	s := env()
+	s.retry = 0
+	ctx := context.Background()
+	for range readTries {
+		s.saveAll(ctx)
+	}
+	if s.setAside == "" {
+		t.Fatal("not set aside")
+	}
+	restore()
+	move(t, data, data+".empty")
+	move(t, disk, data)
+	s.saveAll(ctx)
+	storedFiles(t, media, data)
+}
+
+// What the folder that appears holds wins over an older check of the same file.
+func TestNewerStoredResultWins(t *testing.T) {
+	media, data, _, env := scannedTwice(t)
+	s := env() // read from a folder with results
+	a := filepath.Join(media, "a.mkv")
+	old := s.records[a]
+	old.ModTime, old.Checked = 1, old.Checked.Add(-time.Hour)
+	s.records[a] = old
+	stored, err := os.ReadFile(filepath.Join(data, resultsName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherFolder(t, data, ".old")
+	write(t, filepath.Join(data, resultsName), string(stored))
+	s.saveAll(context.Background())
+	if s.records[a].ModTime == 1 {
+		t.Error("an older check replaced the stored one")
+	}
+	storedFiles(t, media, data)
+}
+
+// The widget says the folder is what is missing, not that the file will be renamed.
+func TestAwayDataFolderWidget(t *testing.T) {
+	_, data, host, env := scannedTwice(t)
+	move(t, data, data+".away")
+	env().saveAll(context.Background())
+	if w := host.lastWidget(); !strings.Contains(w, "data folder cannot be reached") || strings.Contains(w, "renamed") {
+		t.Errorf("widget: %s", w)
 	}
 }
