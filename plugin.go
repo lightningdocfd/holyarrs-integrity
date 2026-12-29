@@ -47,6 +47,7 @@ type record struct {
 type scanner struct {
 	checkDownloads bool
 	notes          []string  // folder mistakes, guarded by recMu
+	widgetNotes    []string  // those the widget last carried
 	filmsElsewhere bool      // the last folder check that worked found no film in place
 	saveErr        error     // why results or the report cannot be saved just now
 	resultsErr     error     // why the results file cannot; alerts wait for this one only
@@ -338,7 +339,6 @@ func (s *scanner) pass(ctx context.Context) (int, error) {
 // three below are for the caller that holds s.mu or is the only goroutine.
 func (s *scanner) saveAll(ctx context.Context) {
 	s.out.Close() // harmless when none is open
-	unread, stuck, away := s.unloaded, s.stuck, errors.Is(s.resultsErr, errNoFolder)
 	err := s.reload()
 	if err == nil {
 		err = s.save()
@@ -348,7 +348,8 @@ func (s *scanner) saveAll(ctx context.Context) {
 	s.out, openErr = os.OpenFile(filepath.Join(s.data, resultsName), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	s.resultsErr = errors.Join(err, openErr)
 	s.saved(ctx, errors.Join(s.resultsErr, s.writeReport()))
-	if (unread != s.unloaded || stuck != s.stuck || away != errors.Is(s.resultsErr, errNoFolder)) && s.saveErr != nil { // still failing, but not as shown
+	// Still failing, but not as the page or the widget last showed it.
+	if now := s.currentNotes(); s.saveErr != nil && !(slices.Equal(now, s.notes) && slices.Equal(now, s.widgetNotes)) {
 		s.setNotes()
 		s.widget(ctx)
 	}

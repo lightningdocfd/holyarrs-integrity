@@ -87,7 +87,17 @@ func (s *scanner) checkSetup(ctx context.Context) {
 
 // setNotes rebuilds the notes from what is known.
 func (s *scanner) setNotes() {
-	var notes []string
+	notes := s.currentNotes()
+	for _, n := range notes {
+		log.Print(n)
+	}
+	s.recMu.Lock()
+	s.notes = notes
+	s.recMu.Unlock()
+}
+
+// currentNotes is what there is to warn about just now.
+func (s *scanner) currentNotes() (notes []string) {
 	if s.filmsElsewhere {
 		notes = append(notes, "Films cannot be replaced: for movies, approve the folder HolyArrs uses as its movie library.")
 	}
@@ -109,10 +119,5 @@ func (s *scanner) setNotes() {
 	if s.checkDownloads && s.downloads == "" {
 		notes = append(notes, "Downloads are not checked: approve a downloads folder, or turn Check downloads off.")
 	}
-	for _, n := range notes {
-		log.Print(n)
-	}
-	s.recMu.Lock()
-	s.notes = notes
-	s.recMu.Unlock()
+	return notes
 }

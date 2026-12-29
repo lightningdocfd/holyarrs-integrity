@@ -370,3 +370,44 @@ func TestPageSaysNotReadAfterAwayAtStart(t *testing.T) {
 		t.Errorf("page during the read: %s", page)
 	}
 }
+
+// A second folder whose results cannot be read gets the warning that says so, not the one for a read under way.
+func TestWarningAfterAnotherUnreadableFolder(t *testing.T) {
+	_, data, host, env := scannedTwice(t)
+	failReads(t, "")
+	s := env()
+	ctx := context.Background()
+	s.saveAll(ctx)
+	otherFolder(t, data, ".first")
+	write(t, filepath.Join(data, resultsName), "")
+	s.saveAll(ctx)
+	const want = "Stored results cannot be read, so alerts wait"
+	if w := host.lastWidget(); !strings.Contains(w, want) {
+		t.Errorf("widget: %s", w)
+	}
+	if page := string(s.pageFile("index.html").Body); !strings.Contains(page, want) {
+		t.Errorf("page: %s", page)
+	}
+}
+
+// While another folder is read, the page does not say what was wrong with the one before.
+func TestPageDuringReadOfAnotherUnreadableFolder(t *testing.T) {
+	_, data, _, env := scannedTwice(t)
+	failReads(t, "")
+	real := renameResults
+	t.Cleanup(func() { renameResults = real })
+	renameResults = func(string, string) error { return errors.New("refused") }
+	s := env()
+	s.retry = 0
+	ctx := context.Background()
+	for range readTries {
+		s.saveAll(ctx)
+	}
+	otherFolder(t, data, ".first")
+	var page string
+	onRead(t, func() { page = string(s.pageFile("index.html").Body) })
+	s.saveAll(ctx)
+	if !strings.Contains(page, "not read yet") || strings.Contains(page, "renamed") {
+		t.Errorf("page during the read: %s", page)
+	}
+}
