@@ -332,7 +332,7 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 		}
 		log.Printf("alert: %v", err)
 		if errors.Is(err, errNotTaken) {
-			s.alerted = before // the next alert waits for this one, so it sees it
+			s.alerted = before                                // the next alert waits for this one, so it sees it
 			if err := saveAlerted(path, before); err != nil { // not delivered: try again later
 				log.Printf("alert list: %v", err)
 			}
