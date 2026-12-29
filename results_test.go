@@ -166,7 +166,7 @@ func TestFreshStartDoesNotRepeatAlerts(t *testing.T) {
 	data := t.TempDir()
 	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": t.TempDir()})
 	seen := map[string]int64{"/away/a.mkv": 1, "/read/\uFFFD.mkv": 2, "/read/deleted.mkv": 3}
-	if err := saveAlerted(filepath.Join(data, alertedName), seen); err != nil {
+	if _, err := saveAlerted(data, seen); err != nil {
 		t.Fatal(err)
 	}
 	s.found = map[string]fs.FileInfo{"/read/\xff.mkv": nil}
@@ -301,7 +301,7 @@ func TestAlertListKeepsSharedNameUntilAllAreChecked(t *testing.T) {
 	data := t.TempDir()
 	s := testScanner(t, map[string]string{"HOLYARRS_PLUGIN_DATA": data, "HOLYARRS_PLUGIN_TARGET": host.url}, map[string]string{"movies": t.TempDir()})
 	healthy, waiting := "/m/\xe8.mkv", "/m/\xe9.mkv"
-	if err := saveAlerted(filepath.Join(data, alertedName), map[string]int64{alertKey(waiting): 1}); err != nil {
+	if _, err := saveAlerted(data, map[string]int64{alertKey(waiting): 1}); err != nil {
 		t.Fatal(err)
 	}
 	s.found = map[string]fs.FileInfo{healthy: nil, waiting: nil}
@@ -513,4 +513,35 @@ func TestAwayDataFolderWidget(t *testing.T) {
 	if w := host.lastWidget(); !strings.Contains(w, "data folder cannot be reached") || strings.Contains(w, "renamed") {
 		t.Errorf("widget: %s", w)
 	}
+}
+
+// What was alerted about is not forgotten when the data folder, with its list, drops away during a run.
+func TestAwayDataFolderDoesNotRepeatAlerts(t *testing.T) {
+	_, data, host, env := scannedTwice(t)
+	s := env()
+	ctx := context.Background()
+	s.saveAll(ctx)
+	s.publish(ctx)
+	_, before := host.sent()
+	quiet := func(when string) {
+		t.Helper()
+		s.publish(ctx)
+		if _, alerts := host.sent(); len(alerts) != len(before) {
+			t.Fatalf("%s: alerted again: %q", when, alerts[len(before):])
+		}
+	}
+	move(t, data, data+".away")
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	quiet("dropped during a scan")
+	s.saveAll(ctx)
+	quiet("after saving to the empty folder")
+
+	// The disk returns with its own list, which lacks what was alerted about meanwhile.
+	move(t, data, data+".empty")
+	move(t, data+".away", data)
+	write(t, filepath.Join(data, alertedName), "{}")
+	s.saveAll(ctx)
+	quiet("back with an older list")
 }
