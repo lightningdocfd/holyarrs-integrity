@@ -112,7 +112,7 @@ Lists the damaged files of the last scan, without any replaced since under the s
 2. It offers up to 3 releases that were refused for nothing but your copy already being good enough, most seeders first. Releases you turned down before, for any episode, are left out. One with the same name as the damaged copy comes last and is labelled. When there are none, it says how many others HolyArrs lists, such as ones of the same quality.
 3. **Use this one**, then **Replace the damaged file with this**, sends it to your downloader.
 
-It offers nothing for a file that matches no title, holds several episodes, or already has a download running. The person pressing needs the right to manage the Library, and replacing a show episode from this page works only for the owner.
+It offers nothing for a file that matches no title, holds several episodes, or already has a download running. The person pressing needs the right to manage the Library.
 
 Approve the same folders HolyArrs uses as Library folders. If the movies folder sits above the movie library, films cannot be replaced; the plugin checks this and warns on the widget and the page.
 
