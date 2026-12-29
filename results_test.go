@@ -514,3 +514,34 @@ func TestAwayDataFolderWidget(t *testing.T) {
 		t.Errorf("widget: %s", w)
 	}
 }
+
+// What was alerted about is not forgotten when the data folder, with its list, drops away during a run.
+func TestAwayDataFolderDoesNotRepeatAlerts(t *testing.T) {
+	_, data, host, env := scannedTwice(t)
+	s := env()
+	ctx := context.Background()
+	s.saveAll(ctx)
+	s.publish(ctx)
+	_, before := host.sent()
+	quiet := func(when string) {
+		t.Helper()
+		s.publish(ctx)
+		if _, alerts := host.sent(); len(alerts) != len(before) {
+			t.Fatalf("%s: alerted again: %q", when, alerts[len(before):])
+		}
+	}
+	move(t, data, data+".away")
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	quiet("dropped during a scan")
+	s.saveAll(ctx)
+	quiet("after saving to the empty folder")
+
+	// The disk returns with its own list, which lacks what was alerted about meanwhile.
+	move(t, data, data+".empty")
+	move(t, data+".away", data)
+	write(t, filepath.Join(data, alertedName), "{}")
+	s.saveAll(ctx)
+	quiet("back with an older list")
+}

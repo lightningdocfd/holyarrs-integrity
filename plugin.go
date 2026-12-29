@@ -77,6 +77,7 @@ type scanner struct {
 
 	// the damaged files, by modification time, of an alert kept back because of resultsErr; nil when none was
 	held map[string]int64
+	alerted map[string]int64 // the alert list as last known, for when its folder drops away
 	// whether the last scan would forget a path, for stored results that are read after it
 	gone    func(path string) bool
 	keyGone func(key string) bool  // that for an alert list key with no file in found

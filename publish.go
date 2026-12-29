@@ -273,6 +273,8 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 			log.Printf("alert list unreadable, starting again: %v", err)
 		}
 	}
+	maps.Copy(before, s.alerted) // the file in the folder there now may be missing or older
+	s.alerted = before
 	now := map[string]int64{}
 	known := map[string]bool{}
 	for p, r := range s.records { // remember files that cannot be judged just now
@@ -322,6 +324,7 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 		log.Printf("alert list: %v", err)
 		return nil
 	}
+	s.alerted = now
 	return func() {
 		err := s.host.send(ctx, alertWait, http.MethodPost, "/api/v1/plugin-hooks/notify", msg)
 		if err == nil {
@@ -329,6 +332,7 @@ func (s *scanner) prepareAlert(ctx context.Context, bad []record, only map[strin
 		}
 		log.Printf("alert: %v", err)
 		if errors.Is(err, errNotTaken) {
+			s.alerted = before // the next alert waits for this one, so it sees it
 			if err := saveAlerted(path, before); err != nil { // not delivered: try again later
 				log.Printf("alert list: %v", err)
 			}
