@@ -43,7 +43,7 @@ func TestOldVerdictsAreWaitingAndFirst(t *testing.T) {
 }
 
 // 0.4.2 changed what the checks find, so what 0.4.1 stored with rules 3 must not stand.
-func TestResultsFrom041AreCheckedAgain(t *testing.T) {
+func TestResultsFrom042AreCheckedAgain(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a.mkv")
 	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
@@ -52,8 +52,8 @@ func TestResultsFrom041AreCheckedAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := record{Result: check.Result{Path: path, Status: check.OK, Size: info.Size()}, ModTime: info.ModTime().UnixNano(), Rules: 3}
+	r := record{Result: check.Result{Path: path, Status: check.OK, Size: info.Size()}, ModTime: info.ModTime().UnixNano(), Rules: 4}
 	if (&scanner{records: map[string]record{path: r}}).current(path, info) {
-		t.Fatal("a result from 0.4.1 was taken as current")
+		t.Fatal("a result from 0.4.2 was taken as current")
 	}
 }
