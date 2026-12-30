@@ -175,7 +175,7 @@
 
   // notes drops the warnings every replacement draws, as the damaged copy counts as good enough to HolyArrs.
   function notes(r, warnings) {
-    const known = (r.reasons || []).filter((x) => x.effect === "fail").map((x) => x.detail);
+    const known = (r.reasons || []).filter((x) => x.effect === "fail").map((x) => x.text);
     const failed = "sent although it failed: ";
     const rest = (warnings || []).map((w) => {
       if (w === "this Version already has a good enough copy; the new one will replace it") return "";

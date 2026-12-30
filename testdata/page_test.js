@@ -266,7 +266,7 @@ async function main() {
 
   // HolyArrs warns of every such replacement that the damaged copy was good enough; only the rest is shown
   const good = "the current file is already good enough", newer = "this Version already has a good enough copy; the new one will replace it";
-  const enough = release(12, 2, { reasons: [{ effect: "fail", code: "better.good_enough_already", detail: good }] });
+  const enough = release(12, 2, { reasons: [{ effect: "fail", code: "better.good_enough_already", text: good }] });
   for (const [warnings, want] of [
     [["sent although it failed: " + good, newer], ""],
     [undefined, ""],
