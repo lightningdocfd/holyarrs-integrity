@@ -15,3 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          # Gitea's token cannot call the GitHub API or upload code-scanning results.
+          online-audits: ${{ github.server_url == 'https://github.com' }}
+          advanced-security: ${{ github.server_url == 'https://github.com' }}
