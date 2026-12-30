@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -396,6 +397,72 @@ func TestPageFiles(t *testing.T) {
 	for _, p := range []string{"results.jsonl", "../plugin.go", ""} {
 		if a := ask(p); a.Status != 404 || len(a.Body) != 0 {
 			t.Errorf("%q: %d", p, a.Status)
+		}
+	}
+}
+
+// A sound copy gives back the rejections of the same episode, however either name writes it.
+func TestImportCheckEpisodeNames(t *testing.T) {
+	for _, tc := range []struct {
+		damaged, sound string
+		cleared        bool
+	}{
+		{"S.S01E01.mkv", "S.S01.E01.h264", true},
+		{"S.S01E01.mkv", "S.s1e1.h264", true},
+		{"S.S01E01.mkv", "S.1x01.h264", true},
+		{"S.1x01.mkv", "S.1x01.WEB.h264", true},
+		{"S.2024.03.05.mkv", "S 2024-03-05 720p.h264", true},
+		{"[Grp] S - 015.mkv", "S - 015v2 [1080p].h264", true},
+		{"S.S01E01E02.mkv", "S.S01E01-E02.h264", true},
+		{"S.S01E01.mkv", "S.S01E01E02.h264", true},
+		{"S.S01E01E02.mkv", "S.S01E01.h264", false},
+		{"S.S01E01.mkv", "S.S02E01.h264", false},
+		{"S.1x01.mkv", "S.1x02.h264", false},
+		{"S.2024.03.05.mkv", "S.2024.03.06.h264", false},
+		{"S - 015.mkv", "S - 016.h264", false},
+		{"S.1920x1080.mkv", "S.1920x1080.h264", false}, // a picture size is no episode
+		{"a8f3k2.mkv", "a8f3k2.h264", false},
+	} {
+		c, dl := checker(t, map[string]string{"HOLYARRS_PLUGIN_SETTING_MAX_REJECTS": "1"})
+		ask := func(id int64, file, content string) string {
+			write(t, filepath.Join(dl, file), content)
+			p := job(id, "S", file)
+			p.Kind = "show"
+			return final(t, c, p).Answer
+		}
+		ask(1, tc.damaged, "bad")
+		ask(2, tc.sound, goodStream)
+		want := map[bool]string{true: "reject", false: "review"}[tc.cleared]
+		if got := ask(3, "next.mkv", "bad"); got != want {
+			t.Errorf("%s then %s: next damaged download got %s, want %s", tc.damaged, tc.sound, got, want)
+		}
+	}
+}
+
+// A show's rejection that names no episode can never be answered, so it lapses. A movie's does not.
+func TestImportCheckUnnamedRejectionsLapse(t *testing.T) {
+	day := int64(24 * 60 * 60)
+	for name, tc := range map[string]struct {
+		kind, record, want string
+		age                int64
+	}{
+		"recent":            {"show", `{"download":1,"at":%d}`, "review", 29 * day},
+		"old":               {"show", `{"download":1,"at":%d}`, "reject", 31 * day},
+		"old, from 0.4.3":   {"show", `{"download":1%.0d}`, "reject", 0},
+		"named":             {"show", `{"download":1,"episodes":["1x1"],"at":%d}`, "review", 31 * day},
+		"named, from 0.4.3": {"show", `{"download":1,"episode":"s01e01"%.0d}`, "review", 0},
+		"movie":             {"movie", `{"download":1,"at":%d}`, "review", 31 * day},
+	} {
+		c, _ := checker(t, map[string]string{"HOLYARRS_PLUGIN_SETTING_MAX_REJECTS": "1"})
+		at := int64(0)
+		if tc.age != 0 {
+			at = time.Now().Unix() - tc.age
+		}
+		write(t, filepath.Join(c.s.data, rejectsName), fmt.Sprintf(`{"%s|s":[`+tc.record+`]}`, tc.kind, at))
+		p := job(2, "S", "bad.mkv")
+		p.Kind = tc.kind
+		if got := final(t, c, p).Answer; got != tc.want {
+			t.Errorf("%s: got %s, want %s", name, got, tc.want)
 		}
 	}
 }
