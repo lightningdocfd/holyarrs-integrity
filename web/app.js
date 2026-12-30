@@ -173,6 +173,19 @@
     return fails.every((x) => x.code === "better.good_enough_already");
   }
 
+  // notes drops the warnings every replacement draws, as the damaged copy counts as good enough to HolyArrs.
+  function notes(r, warnings) {
+    const known = (r.reasons || []).filter((x) => x.effect === "fail").map((x) => x.detail);
+    const failed = "sent although it failed: ";
+    const rest = (warnings || []).map((w) => {
+      if (w === "this Version already has a good enough copy; the new one will replace it") return "";
+      if (!w.startsWith(failed)) return w;
+      const why = w.slice(failed.length).split("; ").filter((x) => !known.includes(x));
+      return why.length ? failed + why.join("; ") : "";
+    }).filter(Boolean);
+    return rest.length ? " HolyArrs also says: " + rest.map((w) => w.replace(/\.$/, "") + ".").join(" ") : "";
+  }
+
   // find searches for a file; old gathers the names of its earlier picks, which a new search hides.
   async function find(file, old, say) {
     say("Finding the title…");
@@ -246,7 +259,7 @@
         if (at.slot.id !== offered.slot.id || fileID(at.slot) !== fileID(offered.slot)) throw new Error("The file has changed since the search, so nothing was sent.");
         const got = await api("POST", "/api/v1/releases/" + r.id + "/choose", { slot_id: at.slot.id, force: true });
         if (got.not_sent) throw new Error("Your downloader did not get it: " + got.not_sent + ".");
-        say([got.sending ? "HolyArrs is still sending it to your downloader. Check Downloads in HolyArrs." : "Sent to your downloader. The file stays listed until a later scan.", ...(got.warnings || [])].join(" "));
+        say((got.sending ? "HolyArrs is still sending it to your downloader. Check Downloads in HolyArrs." : "Sent to your downloader. The file stays listed until a later scan.") + notes(r, got.warnings));
       } catch (e) {
         sent = false;
         start.disabled = false;

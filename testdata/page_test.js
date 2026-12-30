@@ -264,6 +264,23 @@ async function main() {
     assert.strictEqual(p.list.all("Find a new copy")[0].disabled, !again);
   }
 
+  // HolyArrs warns of every such replacement that the damaged copy was good enough; only the rest is shown
+  const good = "the current file is already good enough", newer = "this Version already has a good enough copy; the new one will replace it";
+  const enough = release(12, 2, { reasons: [{ effect: "fail", code: "better.good_enough_already", detail: good }] });
+  for (const [warnings, want] of [
+    [["sent although it failed: " + good, newer], ""],
+    [undefined, ""],
+    [["sent although it failed: " + good + "; the source is at its daily limit", newer], " HolyArrs also says: sent although it failed: the source is at its daily limit."],
+    [["left out: S01E02", "the Release gate is skipped: this Title is not out yet."], " HolyArrs also says: left out: S01E02. the Release gate is skipped: this Title is not out yet."],
+  ]) {
+    p = page([film], movie({}, [enough], { "POST /api/v1/releases/12/choose": [200, { warnings }] }));
+    await p.press("Find a new copy");
+    await p.press("Use this one");
+    await p.press("Replace the damaged file with this");
+    const sent = "Sent to your downloader. The file stays listed until a later scan.";
+    assert.ok(p.text().split("\n").includes(sent + want), sent + want + " not a line of: " + p.text());
+  }
+
   // a list too big for the page arrives as success with no body
   await none({ ...movie(), "GET /api/v1/titles": [200, null] }, "too big for this page");
   const tooBig = (kind, titles) => (m) => [200, m.path.endsWith("?kind=" + kind) ? null : { titles }];
