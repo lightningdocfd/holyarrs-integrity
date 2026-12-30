@@ -28,17 +28,17 @@ const listMax = 100
 // can be matched to it.
 const unnamedLapse = 30 * 24 * time.Hour
 
-// The ways a file name says which episode it is.
+// The ways a file name says which episode it is. Absolute numbers ("Show - 015") are left out: a season can be
+// written too many ways for two of them to be told apart safely.
 var (
 	seasonTag = regexp.MustCompile(`(?i)s(\d{1,4})[ ._-]?e(\d{1,4})`) // S01E02
 	// what may follow it in a file of several: E03, -E03, & S01E03, or a bare -03
 	seasonMore = regexp.MustCompile(`(?i)^(?:(?:[ .]?[-+&][ .]?(?:s\d{1,4}[ .-]?)?|[ .-]?)e(\d{1,4})|[-+](\d{1,3})\b)`)
 	dateTag    = regexp.MustCompile(`(?:^|\D)((?:19|20)\d\d)[ .-](\d\d)[ .-](\d\d)(?:$|\D)`)
-	crossTag   = regexp.MustCompile(`(?i)(?:^|[ .\[(-])(\d{1,2})x(\d{2,3})((?:[x-](?:\d{1,2}x)?\d{2,3})*)(?:$|[ .\])-])`) // 1x02
-	crossMore  = regexp.MustCompile(`(?i)[x-](?:\d{1,2}x)?(\d{2,3})`)
-	numberTag  = regexp.MustCompile(` - (\d{1,4})(?:v\d)?(?:$|[ \[(])`) // Show - 015
-	dashNumber = regexp.MustCompile(` - \d`)
-	seasonWord = regexp.MustCompile(`(?i)(?:^|[ .])(?:s|season )(\d{1,2})(?:$|[ .])|(?:^|[ .])(\d)(?:nd|rd|th) season`)
+	crossTag   = regexp.MustCompile(`(?i)(?:^|[ .\[(-])(\d{1,2})x(\d{2,3})\b`) // 1x02
+	crossMore  = regexp.MustCompile(`(?i)^[x-](?:\d{1,2}x)?(\d{2,3})\b`)
+	// another episode written in a way not read above, so the file holds more than is known
+	unread = regexp.MustCompile(`(?i)^(?:[-+&~,]|[ .](?:[&+~,]|and)[ .])[ .]?(?:e?\d+\b|\d{1,2}x\d)|s\d{1,4}[ ._-]?e\d`)
 )
 
 // episodeIDs names the episodes a file holds, the same however its name writes them; none if it does not say.
@@ -51,45 +51,35 @@ func episodeIDs(file string) []string {
 func parseEpisodes(name string) []string {
 	name = strings.ReplaceAll(name, "_", " ")
 	num := func(s string) int { n, _ := strconv.Atoi(s); return n }
-	id := func(season, episode int) string { return fmt.Sprintf("%dx%d", season, episode) }
-	if m := seasonTag.FindStringSubmatchIndex(name); m != nil {
-		season, last := num(name[m[2]:m[3]]), num(name[m[4]:m[5]])
-		ids := []string{id(season, last)}
-		for rest := name[m[1]:]; ; {
-			n := seasonMore.FindStringSubmatch(rest)
-			// a bare number counts only as the next episode, not "-24.Hours"
-			if n == nil || n[1] == "" && num(n[2]) != last+1 {
-				return ids
+	// run reads the episodes that follow the first; each must be the next one, as a range hides those between
+	run := func(season, first int, rest string, more *regexp.Regexp) []string {
+		ids := []string{fmt.Sprintf("%dx%d", season, first)}
+		for last := first; ; last++ {
+			n := more.FindStringSubmatch(rest)
+			if n == nil {
+				break
 			}
-			last, rest = num(n[1]+n[2]), rest[len(n[0]):]
-			ids = append(ids, id(season, last))
+			if num(strings.Join(n[1:], "")) != last+1 {
+				return nil
+			}
+			ids, rest = append(ids, fmt.Sprintf("%dx%d", season, last+1)), rest[len(n[0]):]
 		}
+		if unread.MatchString(rest) {
+			return nil
+		}
+		return ids
+	}
+	if m := seasonTag.FindStringSubmatchIndex(name); m != nil {
+		return run(num(name[m[2]:m[3]]), num(name[m[4]:m[5]]), name[m[1]:], seasonMore)
 	}
 	if m := dateTag.FindStringSubmatch(name); m != nil {
 		return []string{m[1] + "-" + m[2] + "-" + m[3]}
 	}
 	// "5.1x264" is sound and picture, not an episode
-	if m := crossTag.FindStringSubmatch(name); m != nil && m[2] != "264" && m[2] != "265" {
-		season, last := num(m[1]), num(m[2])
-		ids := []string{id(season, last)}
-		for _, n := range crossMore.FindAllStringSubmatch(m[3], -1) {
-			if num(n[1]) != last+1 {
-				break
-			}
-			last++
-			ids = append(ids, id(season, last))
-		}
-		return ids
+	if m := crossTag.FindStringSubmatchIndex(name); m != nil && name[m[4]:m[5]] != "264" && name[m[4]:m[5]] != "265" {
+		return run(num(name[m[2]:m[3]]), num(name[m[4]:m[5]]), name[m[1]:], crossMore)
 	}
-	m := numberTag.FindStringSubmatch(name)
-	if m == nil || len(dashNumber.FindAllString(name, -1)) != 1 || len(m[1]) == 4 && num(m[1]) >= 1900 && num(m[1]) <= 2099 {
-		return nil
-	}
-	season := ""
-	if w := seasonWord.FindStringSubmatch(name); w != nil {
-		season = fmt.Sprintf("s%d", num(w[1]+w[2]))
-	}
-	return []string{fmt.Sprintf("%s#%d", season, num(m[1]))}
+	return nil
 }
 
 // sampleName finds samples, which HolyArrs does not import.

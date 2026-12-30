@@ -412,7 +412,7 @@ func TestImportCheckEpisodeNames(t *testing.T) {
 		{"S.S01E01.mkv", "S.1x01.h264", true},
 		{"S.1x01.mkv", "S.1x01.WEB.h264", true},
 		{"S.2024.03.05.mkv", "S 2024-03-05 720p.h264", true},
-		{"[Grp] S - 015.mkv", "S - 015v2 [1080p].h264", true},
+		{"[Grp] S - 015.mkv", "S - 015v2 [1080p].h264", false}, // lapses instead
 		{"S.S01E01E02.mkv", "S.S01E01-E02.h264", true},
 		{"S.S01E01.mkv", "S.S01E01E02.h264", true},
 		{"S.S01E01E02.mkv", "S.S01E01.h264", false},
@@ -474,13 +474,13 @@ func TestEpisodeIDs(t *testing.T) {
 		"S.S01E1085.mkv": "1x1085", "S.S01E01E02.mkv": "1x1 1x2", "S.S01E01-E02.mkv": "1x1 1x2",
 		"S.S01E01-02.mkv": "1x1 1x2", "S.S01E01+E02.mkv": "1x1 1x2", "S.S01E01 & E02.mkv": "1x1 1x2",
 		"S.S01E01-S01E02.mkv": "1x1 1x2", "S.S01E01-720p.mkv": "1x1", "S - S01E01 - 24 Hours.mkv": "1x1",
-		"S.S01E01-24.Hours.mkv": "1x1",
-		"S.1x02.mkv":            "1x2", "S.1x01-1x02.mkv": "1x1 1x2", "S.1x01x02.mkv": "1x1 1x2", "S.1x01-720p.mkv": "1x1",
+		"S.S01E01-24.Hours.mkv": "",
+		"S.1x02.mkv":            "1x2", "S.1x01-1x02.mkv": "1x1 1x2", "S.1x01x02.mkv": "", "S.1x01-720p.mkv": "1x1",
 		"S.2024.03.05.DDP5.1x264-GRP.mkv": "2024-03-05", "S [AC3 5.1x265].mkv": "", "S.AAC2.0x264.mkv": "",
-		"S - 015 [AC3 5.1x265].mkv": "#15", "S.1920x1080.mkv": "",
-		"S - 015.mkv": "#15", "[G] S - 015 1080p.mkv": "#15", "[G]_S_-_015_[720p].mkv": "#15", "S - 015 END.mkv": "#15",
-		"[G] S S2 - 05 (1080p).mkv": "s2#5", "[G] S 2nd Season - 05.mkv": "s2#5",
-		"S - 2 - 05 [720p].mkv": "", "S - 015 - 016.mkv": "", "[G] S - 12.5 [1080p].mkv": "", "S - 2019 - Title.mkv": "",
+		"S - 015 [AC3 5.1x265].mkv": "", "S.1920x1080.mkv": "", "[G] Overlord IV - 05.mkv": "", "S - 015.mkv": "",
+		"S.S01E01-03.mkv": "", "S.S01E01-E03.mkv": "", "S.1x01-03.mkv": "", "S.S01E01~E02.mkv": "",
+		"S.S01E01,E02.mkv": "", "S.S01E01.and.E02.mkv": "", "S.S01E01.S01E02.mkv": "", "S.1x01 & 1x02.mkv": "",
+		"S.S01E01-S02E01.mkv": "", "S.S01E01E02E03.mkv": "1x1 1x2 1x3",
 		"a8f3k2.mkv": "",
 	} {
 		if got := strings.Join(episodeIDs(name), " "); got != want {
