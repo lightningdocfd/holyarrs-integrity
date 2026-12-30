@@ -8,6 +8,8 @@ on:
 permissions: read-all
 jobs:
   analysis:
+    # Scorecard reads the GitHub API, which a Gitea token cannot.
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     permissions:
       security-events: write
