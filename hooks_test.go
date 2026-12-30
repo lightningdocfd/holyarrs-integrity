@@ -480,7 +480,8 @@ func TestEpisodeIDs(t *testing.T) {
 		"S - 015 [AC3 5.1x265].mkv": "", "S.1920x1080.mkv": "", "[G] Overlord IV - 05.mkv": "", "S - 015.mkv": "",
 		"S.S01E01-03.mkv": "", "S.S01E01-E03.mkv": "", "S.1x01-03.mkv": "", "S.S01E01~E02.mkv": "",
 		"S.S01E01,E02.mkv": "", "S.S01E01.and.E02.mkv": "", "S.S01E01.S01E02.mkv": "", "S.1x01 & 1x02.mkv": "",
-		"S.S01E01-S02E01.mkv": "", "S.S01E01E02E03.mkv": "1x1 1x2 1x3",
+		"S.S01E01-S02E01.mkv": "", "S.1x01.1x02.mkv": "", "S - 1x01 - 1x02.mkv": "", "S.1x01_1x02.mkv": "",
+		"S.2024.03.09.Prelims.mkv": "", "S.2024.03.09.Main.Card.mkv": "", "S.2024.03.05.Part.1.mkv": "", "S.S01E01E02E03.mkv": "1x1 1x2 1x3",
 		"a8f3k2.mkv": "",
 	} {
 		if got := strings.Join(episodeIDs(name), " "); got != want {
