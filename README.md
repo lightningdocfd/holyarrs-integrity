@@ -95,7 +95,7 @@ To update, replace the files and choose **Reload**. A release that changes the c
 Off until you turn on **Check downloads** and give the plugin your `downloads` folder. That folder is never part of the library scan. HolyArrs shows the warning **Can stop imports** for this permission.
 
 - While a download is being checked it shows as **Processing**. One download is checked at a time, whatever the allowed hours.
-- A damaged video turns the download down and HolyArrs searches again. After 3 rejections (a setting) of the same title, the next damaged one waits in Review. A clean download of a movie starts its count again; for a show, a clean copy of an episode takes back that episode's rejections (named like `S01E02`).
+- A damaged video turns the download down and HolyArrs searches again. After 3 rejections (a setting) of the same title, the next damaged one waits in Review. A clean download of a movie starts its count again; for a show, a clean copy of an episode takes back that episode's rejections, matched by `S01E02`, `1x02` or an air date in the file name. A show's rejection whose file name has none of these lapses after 30 days.
 - A video that looks damaged but changed in the last 10 minutes may still be copying, so it is checked again before it is turned down.
 - A file that cannot be judged or read is never a reason to reject. Neither is a download with no video in an approved folder.
 - HolyArrs names at most 100 files of a download, subtitles included. The rest of a bigger one is not checked before import, but the next scan of your library checks it.

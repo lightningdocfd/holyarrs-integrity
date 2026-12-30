@@ -24,7 +24,68 @@ const rejectsName = "rejects.json"
 // from its neighbours, so it is left to the library scan.
 const listMax = 100
 
-var episodeTag = regexp.MustCompile(`(?i)s\d{1,2}(?:[ ._-]?e\d{1,3})+`)
+// unnamedLapse is how long a show's rejection counts when its file name says no episode, as no sound copy
+// can be matched to it.
+const unnamedLapse = 30 * 24 * time.Hour
+
+// The ways a file name says which episode it is. Absolute numbers ("Show - 015") are left out: a season can be
+// written too many ways for two of them to be told apart safely.
+var (
+	seasonTag = regexp.MustCompile(`(?i)s(\d{1,4})[ ._-]?e(\d{1,4})`) // S01E02
+	// what may follow it in a file of several: E03, -E03, & S01E03, or a bare -03
+	seasonMore = regexp.MustCompile(`(?i)^(?:(?:[ .]?[-+&][ .]?(?:s\d{1,4}[ .-]?)?|[ .-]?)e(\d{1,4})|[-+](\d{1,3})\b)`)
+	// releases that share an air date but hold different parts of the day
+	partOfDay = regexp.MustCompile(`(?i)(?:^|[ .-])(?:part|pt|hour|prelims|main[ .]card)(?:$|[ .-]|\d)`)
+	dateTag   = regexp.MustCompile(`(?:^|\D)((?:19|20)\d\d)[ .-](\d\d)[ .-](\d\d)(?:$|\D)`)
+	crossTag  = regexp.MustCompile(`(?i)(?:^|[ .\[(-])(\d{1,2})x(\d{2,3})\b`) // 1x02
+	crossMore = regexp.MustCompile(`(?i)^[x-](?:\d{1,2}x)?(\d{2,3})\b`)
+	// another episode written in a way not read above, so the file holds more than is known
+	unread = regexp.MustCompile(`(?i)^(?:[-+&~,]|[ .](?:[&+~,]|and)[ .])[ .]?(?:e?\d+\b|\d{1,2}x\d)|s\d{1,4}[ ._-]?e\d|[ .-]\d{1,2}x(?:[01]\d{2}|\d{2})\b`)
+)
+
+// episodeIDs names the episodes a file holds, the same however its name writes them; none if it does not say.
+func episodeIDs(file string) []string {
+	return parseEpisodes(strings.TrimSuffix(file, filepath.Ext(file)))
+}
+
+// parseEpisodes reads a name without its extension. Where it is unclear it says nothing: a wrong match would
+// give back a rejection that no sound copy answered.
+func parseEpisodes(name string) []string {
+	name = strings.ReplaceAll(name, "_", " ")
+	num := func(s string) int { n, _ := strconv.Atoi(s); return n }
+	// run reads the episodes that follow the first; each must be the next one, as a range hides those between
+	run := func(season, first int, rest string, more *regexp.Regexp) []string {
+		ids := []string{fmt.Sprintf("%dx%d", season, first)}
+		for last := first; ; last++ {
+			n := more.FindStringSubmatch(rest)
+			if n == nil {
+				break
+			}
+			if num(strings.Join(n[1:], "")) != last+1 {
+				return nil
+			}
+			ids, rest = append(ids, fmt.Sprintf("%dx%d", season, last+1)), rest[len(n[0]):]
+		}
+		if unread.MatchString(rest) {
+			return nil
+		}
+		return ids
+	}
+	if m := seasonTag.FindStringSubmatchIndex(name); m != nil {
+		return run(num(name[m[2]:m[3]]), num(name[m[4]:m[5]]), name[m[1]:], seasonMore)
+	}
+	if m := dateTag.FindStringSubmatch(name); m != nil {
+		if partOfDay.MatchString(name) {
+			return nil
+		}
+		return []string{m[1] + "-" + m[2] + "-" + m[3]}
+	}
+	// "5.1x264" is sound and picture, not an episode
+	if m := crossTag.FindStringSubmatchIndex(name); m != nil && name[m[4]:m[5]] != "264" && name[m[4]:m[5]] != "265" {
+		return run(num(name[m[2]:m[3]]), num(name[m[4]:m[5]]), name[m[1]:], crossMore)
+	}
+	return nil
+}
 
 // sampleName finds samples, which HolyArrs does not import.
 var sampleName = regexp.MustCompile(`(?i)(^|[/._ -])samples?([/._ -]|$)`)
@@ -43,10 +104,19 @@ type importPayload struct {
 	ImportFiles json.RawMessage `json:"import_files"`
 }
 
-// rejection is one turned-down download and the episode that was damaged, if its name says.
+// rejection is one turned-down download and the episodes that were damaged, if the file's name says.
 type rejection struct {
-	Download int64  `json:"download"`
-	Episode  string `json:"episode,omitempty"`
+	Download int64    `json:"download"`
+	Episodes []string `json:"episodes,omitempty"`
+	Episode  string   `json:"episode,omitempty"` // as 0.4.3 and earlier wrote it
+	At       int64    `json:"at,omitempty"`      // when, in Unix seconds; 0.4.3 and earlier did not say
+}
+
+func (r rejection) episodes() []string {
+	if len(r.Episodes) > 0 {
+		return r.Episodes
+	}
+	return parseEpisodes(r.Episode) // a stored tag, not a file name: "s01.e02" has no extension
 }
 
 type verdict struct {
@@ -189,7 +259,7 @@ func (c *importChecker) run(ctx context.Context, run *importRun, p importPayload
 		return
 	}
 	key := strings.ToLower(p.Kind + "|" + p.Title)
-	var sound []string // episode tags of the files found sound
+	var sound []string // episodes of the files found sound
 	allOK := true
 	for i, f := range files {
 		c.set(run, verdict{"wait", fmt.Sprintf("checking for damage, file %d of %d", i+1, len(files))})
@@ -202,7 +272,7 @@ func (c *importChecker) run(ctx context.Context, run *importRun, p importPayload
 			c.drop(p.DownloadID, run) // changed underneath
 			return
 		}
-		episode := strings.ToLower(episodeTag.FindString(filepath.Base(f.path)))
+		episodes := episodeIDs(filepath.Base(f.path))
 		if res.Status == check.Bad {
 			if age := time.Since(f.info.ModTime()); age >= 0 && age < settle { // it may still be copying
 				c.set(run, verdict{"wait", "looks damaged, checking again in a few minutes"})
@@ -210,11 +280,11 @@ func (c *importChecker) run(ctx context.Context, run *importRun, p importPayload
 				return
 			}
 			log.Print(oneLine("import check: BAD " + f.path + ": " + strings.Join(res.Reasons, "; ")))
-			c.set(run, c.turnDown(key, rejection{p.DownloadID, episode}, filepath.Base(f.path)+": "+strings.Join(res.Reasons, "; ")))
+			c.set(run, c.turnDown(key, rejection{Download: p.DownloadID, Episodes: episodes, At: time.Now().Unix()}, filepath.Base(f.path)+": "+strings.Join(res.Reasons, "; ")))
 			return
 		}
 		allOK = allOK && res.Status == check.OK
-		sound = append(sound, episode)
+		sound = append(sound, episodes...)
 	}
 	if allOK {
 		c.forget(key, p.Kind == "movie", sound)
@@ -247,6 +317,11 @@ func (c *importChecker) saveRejects(m map[string][]rejection) error {
 func (c *importChecker) turnDown(key string, r rejection, why string) verdict {
 	m := c.rejects()
 	review := verdict{"review", clean("damaged video, not rejected again: "+why, 200)}
+	if !strings.HasPrefix(key, "movie|") { // a sound copy answers all of a movie's rejections
+		m[key] = slices.DeleteFunc(m[key], func(old rejection) bool {
+			return len(old.episodes()) == 0 && time.Since(time.Unix(old.At, 0)) > unnamedLapse
+		})
+	}
 	if !slices.ContainsFunc(m[key], func(old rejection) bool { return old.Download == r.Download }) {
 		if len(m[key]) >= c.maxRejects {
 			return review
@@ -265,7 +340,8 @@ func (c *importChecker) forget(key string, movie bool, episodes []string) {
 	m := c.rejects()
 	before := len(m[key])
 	left := slices.DeleteFunc(m[key], func(r rejection) bool {
-		return movie || r.Episode != "" && slices.Contains(episodes, r.Episode)
+		ids := r.episodes()
+		return movie || len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool { return !slices.Contains(episodes, id) })
 	})
 	if len(left) == before {
 		return

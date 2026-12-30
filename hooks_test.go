@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -396,6 +397,100 @@ func TestPageFiles(t *testing.T) {
 	for _, p := range []string{"results.jsonl", "../plugin.go", ""} {
 		if a := ask(p); a.Status != 404 || len(a.Body) != 0 {
 			t.Errorf("%q: %d", p, a.Status)
+		}
+	}
+}
+
+// A sound copy gives back the rejections of the same episode, however either name writes it.
+func TestImportCheckEpisodeNames(t *testing.T) {
+	for _, tc := range []struct {
+		damaged, sound string
+		cleared        bool
+	}{
+		{"S.S01E01.mkv", "S.S01.E01.h264", true},
+		{"S.S01E01.mkv", "S.s1e1.h264", true},
+		{"S.S01E01.mkv", "S.1x01.h264", true},
+		{"S.1x01.mkv", "S.1x01.WEB.h264", true},
+		{"S.2024.03.05.mkv", "S 2024-03-05 720p.h264", true},
+		{"[Grp] S - 015.mkv", "S - 015v2 [1080p].h264", false}, // lapses instead
+		{"S.S01E01E02.mkv", "S.S01E01-E02.h264", true},
+		{"S.S01E01.mkv", "S.S01E01E02.h264", true},
+		{"S.S01E01E02.mkv", "S.S01E01.h264", false},
+		{"S.S01E01.mkv", "S.S02E01.h264", false},
+		{"S.1x01.mkv", "S.1x02.h264", false},
+		{"S.2024.03.05.mkv", "S.2024.03.06.h264", false},
+		{"S - 015.mkv", "S - 016.h264", false},
+		{"S.1920x1080.mkv", "S.1920x1080.h264", false}, // a picture size is no episode
+		{"a8f3k2.mkv", "a8f3k2.h264", false},
+	} {
+		c, dl := checker(t, map[string]string{"HOLYARRS_PLUGIN_SETTING_MAX_REJECTS": "1"})
+		ask := func(id int64, file, content string) string {
+			write(t, filepath.Join(dl, file), content)
+			p := job(id, "S", file)
+			p.Kind = "show"
+			return final(t, c, p).Answer
+		}
+		ask(1, tc.damaged, "bad")
+		ask(2, tc.sound, goodStream)
+		want := map[bool]string{true: "reject", false: "review"}[tc.cleared]
+		if got := ask(3, "next.mkv", "bad"); got != want {
+			t.Errorf("%s then %s: next damaged download got %s, want %s", tc.damaged, tc.sound, got, want)
+		}
+	}
+}
+
+// A show's rejection that names no episode can never be answered, so it lapses. A movie's does not.
+func TestImportCheckUnnamedRejectionsLapse(t *testing.T) {
+	day := int64(24 * 60 * 60)
+	for name, tc := range map[string]struct {
+		kind, record, want string
+		age                int64
+	}{
+		"recent":            {"show", `{"download":1,"at":%d}`, "review", 29 * day},
+		"old":               {"show", `{"download":1,"at":%d}`, "reject", 31 * day},
+		"old, from 0.4.3":   {"show", `{"download":1%.0d}`, "reject", 0},
+		"named":             {"show", `{"download":1,"episodes":["1x1"],"at":%d}`, "review", 31 * day},
+		"named, from 0.4.3": {"show", `{"download":1,"episode":"s01e01"%.0d}`, "review", 0},
+		"movie":             {"movie", `{"download":1,"at":%d}`, "review", 31 * day},
+	} {
+		c, _ := checker(t, map[string]string{"HOLYARRS_PLUGIN_SETTING_MAX_REJECTS": "1"})
+		at := int64(0)
+		if tc.age != 0 {
+			at = time.Now().Unix() - tc.age
+		}
+		write(t, filepath.Join(c.s.data, rejectsName), fmt.Sprintf(`{"%s|s":[`+tc.record+`]}`, tc.kind, at))
+		p := job(2, "S", "bad.mkv")
+		p.Kind = tc.kind
+		if got := final(t, c, p).Answer; got != tc.want {
+			t.Errorf("%s: got %s, want %s", name, got, tc.want)
+		}
+	}
+}
+
+// A wrong match would give back a count it should not, so a name that is unclear says nothing.
+func TestEpisodeIDs(t *testing.T) {
+	for name, want := range map[string]string{
+		"S.S01E02.mkv": "1x2", "S.s01.e02.mkv": "1x2", "S_S01E02.mkv": "1x2", "S.S2024E05.mkv": "2024x5",
+		"S.S01E1085.mkv": "1x1085", "S.S01E01E02.mkv": "1x1 1x2", "S.S01E01-E02.mkv": "1x1 1x2",
+		"S.S01E01-02.mkv": "1x1 1x2", "S.S01E01+E02.mkv": "1x1 1x2", "S.S01E01 & E02.mkv": "1x1 1x2",
+		"S.S01E01-S01E02.mkv": "1x1 1x2", "S.S01E01-720p.mkv": "1x1", "S - S01E01 - 24 Hours.mkv": "1x1",
+		"S.S01E01-24.Hours.mkv": "",
+		"S.1x02.mkv":            "1x2", "S.1x01-1x02.mkv": "1x1 1x2", "S.1x01x02.mkv": "", "S.1x01-720p.mkv": "1x1",
+		"S.2024.03.05.DDP5.1x264-GRP.mkv": "2024-03-05", "S [AC3 5.1x265].mkv": "", "S.AAC2.0x264.mkv": "",
+		"S - 015 [AC3 5.1x265].mkv": "", "S.1920x1080.mkv": "", "[G] Overlord IV - 05.mkv": "", "S - 015.mkv": "",
+		"S.S01E01-03.mkv": "", "S.S01E01-E03.mkv": "", "S.1x01-03.mkv": "", "S.S01E01~E02.mkv": "",
+		"S.S01E01,E02.mkv": "", "S.S01E01.and.E02.mkv": "", "S.S01E01.S01E02.mkv": "", "S.1x01 & 1x02.mkv": "",
+		"S.S01E01-S02E01.mkv": "", "S.1x01.1x02.mkv": "", "S - 1x01 - 1x02.mkv": "", "S.1x01_1x02.mkv": "",
+		"S.2024.03.09.Prelims.mkv": "", "S.2024.03.09.Main.Card.mkv": "", "S.2024.03.05.Part.1.mkv": "", "S.S01E01E02E03.mkv": "1x1 1x2 1x3",
+		"a8f3k2.mkv": "",
+	} {
+		if got := strings.Join(episodeIDs(name), " "); got != want {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+	for stored, want := range map[string]string{"s01e02": "1x2", "s01.e02": "1x2", "s1.e2": "1x2", "s01.e01.e02": "1x1 1x2", "s01 e01": "1x1"} {
+		if got := strings.Join(rejection{Episode: stored}.episodes(), " "); got != want {
+			t.Errorf("stored %s: got %q, want %q", stored, got, want)
 		}
 	}
 }
