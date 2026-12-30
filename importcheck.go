@@ -30,34 +30,66 @@ const unnamedLapse = 30 * 24 * time.Hour
 
 // The ways a file name says which episode it is.
 var (
-	seasonTag = regexp.MustCompile(`(?i)s(\d{1,2})((?:[ ._-]?e\d{1,3})+)`)                  // S01E02, s1.e2e3
-	crossTag  = regexp.MustCompile(`(?i)(?:^|[ ._\[(-])(\d{1,2})x(\d{2,3})(?:$|[ ._\])-])`) // 1x02
-	dateTag   = regexp.MustCompile(`(?:^|\D)((?:19|20)\d\d)[ ._-](\d\d)[ ._-](\d\d)(?:$|\D)`)
-	numberTag = regexp.MustCompile(` - (\d{1,4})(?:v\d)?(?:$|[ .]?[\[(]| - |\.)`) // Show - 015
-	digits    = regexp.MustCompile(`\d+`)
+	seasonTag = regexp.MustCompile(`(?i)s(\d{1,4})[ ._-]?e(\d{1,4})`) // S01E02
+	// what may follow it in a file of several: E03, -E03, & S01E03, or a bare -03
+	seasonMore = regexp.MustCompile(`(?i)^(?:(?:[ .]?[-+&][ .]?(?:s\d{1,4}[ .-]?)?|[ .-]?)e(\d{1,4})|[-+](\d{1,3})\b)`)
+	dateTag    = regexp.MustCompile(`(?:^|\D)((?:19|20)\d\d)[ .-](\d\d)[ .-](\d\d)(?:$|\D)`)
+	crossTag   = regexp.MustCompile(`(?i)(?:^|[ .\[(-])(\d{1,2})x(\d{2,3})((?:[x-](?:\d{1,2}x)?\d{2,3})*)(?:$|[ .\])-])`) // 1x02
+	crossMore  = regexp.MustCompile(`(?i)[x-](?:\d{1,2}x)?(\d{2,3})`)
+	numberTag  = regexp.MustCompile(` - (\d{1,4})(?:v\d)?(?:$|[ \[(])`) // Show - 015
+	dashNumber = regexp.MustCompile(` - \d`)
+	seasonWord = regexp.MustCompile(`(?i)(?:^|[ .])(?:s|season )(\d{1,2})(?:$|[ .])|(?:^|[ .])(\d)(?:nd|rd|th) season`)
 )
 
 // episodeIDs names the episodes a file holds, the same however its name writes them; none if it does not say.
-func episodeIDs(name string) []string {
-	name = strings.TrimSuffix(name, filepath.Ext(name))
+func episodeIDs(file string) []string {
+	return parseEpisodes(strings.TrimSuffix(file, filepath.Ext(file)))
+}
+
+// parseEpisodes reads a name without its extension. Where it is unclear it says nothing: a wrong match would
+// give back a rejection that no sound copy answered.
+func parseEpisodes(name string) []string {
+	name = strings.ReplaceAll(name, "_", " ")
 	num := func(s string) int { n, _ := strconv.Atoi(s); return n }
-	if m := seasonTag.FindStringSubmatch(name); m != nil {
-		var ids []string
-		for _, e := range digits.FindAllString(m[2], -1) {
-			ids = append(ids, fmt.Sprintf("%dx%d", num(m[1]), num(e)))
+	id := func(season, episode int) string { return fmt.Sprintf("%dx%d", season, episode) }
+	if m := seasonTag.FindStringSubmatchIndex(name); m != nil {
+		season, last := num(name[m[2]:m[3]]), num(name[m[4]:m[5]])
+		ids := []string{id(season, last)}
+		for rest := name[m[1]:]; ; {
+			n := seasonMore.FindStringSubmatch(rest)
+			// a bare number counts only as the next episode, not "-24.Hours"
+			if n == nil || n[1] == "" && num(n[2]) != last+1 {
+				return ids
+			}
+			last, rest = num(n[1]+n[2]), rest[len(n[0]):]
+			ids = append(ids, id(season, last))
 		}
-		return ids
-	}
-	if m := crossTag.FindStringSubmatch(name); m != nil {
-		return []string{fmt.Sprintf("%dx%d", num(m[1]), num(m[2]))}
 	}
 	if m := dateTag.FindStringSubmatch(name); m != nil {
 		return []string{m[1] + "-" + m[2] + "-" + m[3]}
 	}
-	if m := numberTag.FindStringSubmatch(name); m != nil {
-		return []string{fmt.Sprintf("#%d", num(m[1]))}
+	// "5.1x264" is sound and picture, not an episode
+	if m := crossTag.FindStringSubmatch(name); m != nil && m[2] != "264" && m[2] != "265" {
+		season, last := num(m[1]), num(m[2])
+		ids := []string{id(season, last)}
+		for _, n := range crossMore.FindAllStringSubmatch(m[3], -1) {
+			if num(n[1]) != last+1 {
+				break
+			}
+			last++
+			ids = append(ids, id(season, last))
+		}
+		return ids
 	}
-	return nil
+	m := numberTag.FindStringSubmatch(name)
+	if m == nil || len(dashNumber.FindAllString(name, -1)) != 1 || len(m[1]) == 4 && num(m[1]) >= 1900 && num(m[1]) <= 2099 {
+		return nil
+	}
+	season := ""
+	if w := seasonWord.FindStringSubmatch(name); w != nil {
+		season = fmt.Sprintf("s%d", num(w[1]+w[2]))
+	}
+	return []string{fmt.Sprintf("%s#%d", season, num(m[1]))}
 }
 
 // sampleName finds samples, which HolyArrs does not import.
@@ -89,7 +121,7 @@ func (r rejection) episodes() []string {
 	if len(r.Episodes) > 0 {
 		return r.Episodes
 	}
-	return episodeIDs(r.Episode)
+	return parseEpisodes(r.Episode) // a stored tag, not a file name: "s01.e02" has no extension
 }
 
 type verdict struct {

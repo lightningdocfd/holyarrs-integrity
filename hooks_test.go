@@ -466,3 +466,30 @@ func TestImportCheckUnnamedRejectionsLapse(t *testing.T) {
 		}
 	}
 }
+
+// A wrong match would give back a count it should not, so a name that is unclear says nothing.
+func TestEpisodeIDs(t *testing.T) {
+	for name, want := range map[string]string{
+		"S.S01E02.mkv": "1x2", "S.s01.e02.mkv": "1x2", "S_S01E02.mkv": "1x2", "S.S2024E05.mkv": "2024x5",
+		"S.S01E1085.mkv": "1x1085", "S.S01E01E02.mkv": "1x1 1x2", "S.S01E01-E02.mkv": "1x1 1x2",
+		"S.S01E01-02.mkv": "1x1 1x2", "S.S01E01+E02.mkv": "1x1 1x2", "S.S01E01 & E02.mkv": "1x1 1x2",
+		"S.S01E01-S01E02.mkv": "1x1 1x2", "S.S01E01-720p.mkv": "1x1", "S - S01E01 - 24 Hours.mkv": "1x1",
+		"S.S01E01-24.Hours.mkv": "1x1",
+		"S.1x02.mkv":            "1x2", "S.1x01-1x02.mkv": "1x1 1x2", "S.1x01x02.mkv": "1x1 1x2", "S.1x01-720p.mkv": "1x1",
+		"S.2024.03.05.DDP5.1x264-GRP.mkv": "2024-03-05", "S [AC3 5.1x265].mkv": "", "S.AAC2.0x264.mkv": "",
+		"S - 015 [AC3 5.1x265].mkv": "#15", "S.1920x1080.mkv": "",
+		"S - 015.mkv": "#15", "[G] S - 015 1080p.mkv": "#15", "[G]_S_-_015_[720p].mkv": "#15", "S - 015 END.mkv": "#15",
+		"[G] S S2 - 05 (1080p).mkv": "s2#5", "[G] S 2nd Season - 05.mkv": "s2#5",
+		"S - 2 - 05 [720p].mkv": "", "S - 015 - 016.mkv": "", "[G] S - 12.5 [1080p].mkv": "", "S - 2019 - Title.mkv": "",
+		"a8f3k2.mkv": "",
+	} {
+		if got := strings.Join(episodeIDs(name), " "); got != want {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+	for stored, want := range map[string]string{"s01e02": "1x2", "s01.e02": "1x2", "s1.e2": "1x2", "s01.e01.e02": "1x1 1x2", "s01 e01": "1x1"} {
+		if got := strings.Join(rejection{Episode: stored}.episodes(), " "); got != want {
+			t.Errorf("stored %s: got %q, want %q", stored, got, want)
+		}
+	}
+}
