@@ -1,7 +1,7 @@
 {
   "id": "integrity",
   "name": "Integrity Check",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "author": "lightningdocfd",
   "description": "Finds damaged video files, can check downloads before import and helps you find a new copy.",
   "long_description": "Reads every video in your library folders and reports files that are cut off, have holes or broken frames, or are not video at all. It does not decode pictures, so some damage can slip through. If you turn on Check downloads and give it your download folder, it also checks each finished download before import and turns damaged ones down. The Damaged files page searches for a new copy of a damaged file and replaces it only when you press twice. The plugin never changes or deletes a file itself.",
@@ -86,7 +86,7 @@
     }
   ],
   "icon_file": "icon.svg",
-  "whats_new": "Fixes: damaged AVI files no longer show a wrong count of missing frames (every file is checked again), and stopping a scan no longer logs a false folder warning. Needs HolyArrs 1.4.16.",
+  "whats_new": "Fixes: a sound copy now gives back an episode's rejection however its name writes it, unnamed ones lapse after 30 days, and replacing a file no longer ends with warnings that read like an error. Needs HolyArrs 1.4.16.",
   "developers": [
     "lightningdocfd"
   ],
