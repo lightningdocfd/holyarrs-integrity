@@ -24,9 +24,9 @@ const rejectsName = "rejects.json"
 // from its neighbours, so it is left to the library scan.
 const listMax = 100
 
-// unnamedLapse is how long a show's rejection counts when its file name says no episode, as no sound copy
-// can be matched to it.
-const unnamedLapse = 30 * 24 * time.Hour
+// showLapse is how long a show's rejection counts. A sound copy may never answer it: its name may say no
+// episode, or no sound copy of that episode may arrive.
+const showLapse = 30 * 24 * time.Hour
 
 // The ways a file name says which episode it is. Absolute numbers ("Show - 015") are left out: a season can be
 // written too many ways for two of them to be told apart safely.
@@ -319,7 +319,7 @@ func (c *importChecker) turnDown(key string, r rejection, why string) verdict {
 	review := verdict{"review", clean("damaged video, not rejected again: "+why, 200)}
 	if !strings.HasPrefix(key, "movie|") { // a sound copy answers all of a movie's rejections
 		m[key] = slices.DeleteFunc(m[key], func(old rejection) bool {
-			return len(old.episodes()) == 0 && time.Since(time.Unix(old.At, 0)) > unnamedLapse
+			return time.Since(time.Unix(old.At, 0)) > showLapse
 		})
 	}
 	if !slices.ContainsFunc(m[key], func(old rejection) bool { return old.Download == r.Download }) {

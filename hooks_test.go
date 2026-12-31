@@ -439,8 +439,8 @@ func TestImportCheckEpisodeNames(t *testing.T) {
 	}
 }
 
-// A show's rejection that names no episode can never be answered, so it lapses. A movie's does not.
-func TestImportCheckUnnamedRejectionsLapse(t *testing.T) {
+// A show's rejection may never be answered by a sound copy, so it lapses. A movie's does not.
+func TestImportCheckShowRejectionsLapse(t *testing.T) {
 	day := int64(24 * 60 * 60)
 	for name, tc := range map[string]struct {
 		kind, record, want string
@@ -449,8 +449,9 @@ func TestImportCheckUnnamedRejectionsLapse(t *testing.T) {
 		"recent":            {"show", `{"download":1,"at":%d}`, "review", 29 * day},
 		"old":               {"show", `{"download":1,"at":%d}`, "reject", 31 * day},
 		"old, from 0.4.3":   {"show", `{"download":1%.0d}`, "reject", 0},
-		"named":             {"show", `{"download":1,"episodes":["1x1"],"at":%d}`, "review", 31 * day},
-		"named, from 0.4.3": {"show", `{"download":1,"episode":"s01e01"%.0d}`, "review", 0},
+		"named":             {"show", `{"download":1,"episodes":["1x1"],"at":%d}`, "reject", 31 * day},
+		"named, from 0.4.3": {"show", `{"download":1,"episode":"s01e01"%.0d}`, "reject", 0},
+		"named, recent":     {"show", `{"download":1,"episodes":["1x1"],"at":%d}`, "review", 29 * day},
 		"movie":             {"movie", `{"download":1,"at":%d}`, "review", 31 * day},
 	} {
 		c, _ := checker(t, map[string]string{"HOLYARRS_PLUGIN_SETTING_MAX_REJECTS": "1"})
