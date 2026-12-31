@@ -32,13 +32,14 @@ const showLapse = 30 * 24 * time.Hour
 // written too many ways for two of them to be told apart safely.
 var (
 	seasonTag = regexp.MustCompile(`(?i)s(\d{1,4})[ ._-]?e(\d{1,4})`) // S01E02
-	// what may follow it in a file of several: E03, -E03, & S01E03, or a bare -03
-	seasonMore = regexp.MustCompile(`(?i)^(?:(?:[ .]?[-+&][ .]?(?:s\d{1,4}[ .-]?)?|[ .-]?)e(\d{1,4})|[-+](\d{1,3})\b)`)
+	// what may follow it in a file of several: E03, -E03, & S01E03, or a bare -03. Here and in crossMore the
+	// first group is a season written again, and the rest the episode.
+	seasonMore = regexp.MustCompile(`(?i)^(?:(?:[ .]?[-+&][ .]?(?:s(\d{1,4})[ .-]?)?|[ .-]?)e(\d{1,4})|[-+](\d{1,3})\b)`)
 	// releases that share an air date but hold different parts of the day
 	partOfDay = regexp.MustCompile(`(?i)(?:^|[ .-])(?:part|pt|hour|prelims|main[ .]card)(?:$|[ .-]|\d)`)
 	dateTag   = regexp.MustCompile(`(?:^|\D)((?:19|20)\d\d)[ .-](\d\d)[ .-](\d\d)(?:$|\D)`)
 	crossTag  = regexp.MustCompile(`(?i)(?:^|[ .\[(-])(\d{1,2})x(\d{2,3})\b`) // 1x02
-	crossMore = regexp.MustCompile(`(?i)^[x-](?:\d{1,2}x)?(\d{2,3})\b`)
+	crossMore = regexp.MustCompile(`(?i)^[x-](?:(\d{1,2})x)?(\d{2,3})\b`)
 	// another episode written in a way not read above, so the file holds more than is known
 	unread = regexp.MustCompile(`(?i)^(?:[-+&~,]|[ .](?:[&+~,]|and)[ .])[ .]?(?:e?\d+\b|\d{1,2}x\d)|s\d{1,4}[ ._-]?e\d|[ .-]\d{1,2}x(?:[01]\d{2}|\d{2})\b`)
 )
@@ -61,7 +62,8 @@ func parseEpisodes(name string) []string {
 			if n == nil {
 				break
 			}
-			if num(strings.Join(n[1:], "")) != last+1 {
+			// another season would need its own number
+			if n[1] != "" && num(n[1]) != season || num(strings.Join(n[2:], "")) != last+1 {
 				return nil
 			}
 			ids, rest = append(ids, fmt.Sprintf("%dx%d", season, last+1)), rest[len(n[0]):]
