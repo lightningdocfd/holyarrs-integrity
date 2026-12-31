@@ -335,15 +335,25 @@ func (c *importChecker) turnDown(key string, r rejection, why string) verdict {
 	return verdict{"reject", clean("damaged video: "+why, 200)}
 }
 
-// forget drops the counts a sound download answers: all of a movie's, or the same episodes of a show.
+// forget drops the counts a sound download answers: all of a movie's, or the same episodes of a show. A file
+// of several episodes is answered once each has had a sound copy.
 func (c *importChecker) forget(key string, movie bool, episodes []string) {
 	m := c.rejects()
-	before := len(m[key])
-	left := slices.DeleteFunc(m[key], func(r rejection) bool {
+	var left []rejection
+	changed := false
+	for _, r := range m[key] {
 		ids := r.episodes()
-		return movie || len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool { return !slices.Contains(episodes, id) })
-	})
-	if len(left) == before {
+		wanted := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(episodes, id) })
+		if movie || len(ids) > 0 && len(wanted) == 0 {
+			changed = true
+			continue
+		}
+		if len(wanted) < len(ids) {
+			r.Episodes, r.Episode, changed = wanted, "", true
+		}
+		left = append(left, r)
+	}
+	if !changed {
 		return
 	}
 	if m[key] = left; len(left) == 0 {

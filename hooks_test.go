@@ -495,3 +495,39 @@ func TestEpisodeIDs(t *testing.T) {
 		}
 	}
 }
+
+// A double episode replaced by two singles is answered once both are sound.
+func TestImportCheckDoubleReplacedBySingles(t *testing.T) {
+	at := time.Now().Unix() - 24*60*60
+	for name, record := range map[string]string{
+		"0.4.4": fmt.Sprintf(`{"download":1,"episodes":["1x1","1x2"],"at":%d}`, at),
+		"0.4.3": `{"download":1,"episode":"s01e01e02"}`,
+	} {
+		c, dl := checker(t, map[string]string{"HOLYARRS_PLUGIN_SETTING_MAX_REJECTS": "1"})
+		write(t, filepath.Join(c.s.data, rejectsName), `{"show|s":[`+record+`]}`)
+		ask := func(id int64, file, content string) {
+			write(t, filepath.Join(dl, file), content)
+			p := job(id, "S", file)
+			p.Kind = "show"
+			final(t, c, p)
+		}
+		left := func() (ids []string) {
+			for _, r := range c.rejects()["show|s"] {
+				ids = append(ids, r.episodes()...)
+			}
+			return ids
+		}
+		ask(2, "S.S01E01.h264", goodStream)
+		if got := strings.Join(left(), " "); got != "1x2" {
+			t.Errorf("%s, after the first single: %q left, want 1x2", name, got)
+		}
+		// a part answer must not start the 30 days again
+		if got := c.rejects()["show|s"]; name == "0.4.4" && (len(got) != 1 || got[0].At != at) {
+			t.Errorf("%s, after the first single: %+v, want at %d", name, got, at)
+		}
+		ask(3, "S.S01E02.h264", goodStream)
+		if got := c.rejects()["show|s"]; len(got) != 0 {
+			t.Errorf("%s, after both singles: %+v left", name, got)
+		}
+	}
+}
