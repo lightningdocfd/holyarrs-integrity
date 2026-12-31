@@ -82,7 +82,7 @@
       "label": "Rejections per title",
       "type": "number",
       "default": "3",
-      "help": "After this many, the next damaged download waits in Review instead."
+      "help": "After this many, the next damaged download waits in Review instead. For a show, each counts for 30 days."
     }
   ],
   "icon_file": "icon.svg",
